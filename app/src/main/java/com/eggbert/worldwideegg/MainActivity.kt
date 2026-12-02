@@ -199,7 +199,7 @@ class MainActivity : Activity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        if (started) main.post { sizeBar() }
+        if (started) { root.requestApplyInsets(); main.post { relayout() } }
     }
 
     @Deprecated("Deprecated in Java")
@@ -383,12 +383,34 @@ class MainActivity : Activity() {
             ins
         }
         skin()
+        // fold / unfold: rebuild everything for the new screen size once it's laid out
+        root.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or_, ob ->
+            if ((r - l) != (or_ - ol) || (b - t) != (ob - ot)) main.post { relayout() }
+        }
         setContentView(root)
         window.insetsController?.setSystemBarsAppearance(0,
             WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS)
     }
 
     /** Bubble width: full width on the cover screen, a comfy centred bubble when unfolded. */
+    private var lastW = 0
+    private var lastH = 0
+
+    /** Re-fits the bar, home, glance page, tab grid and any open sheet to the current screen. */
+    private fun relayout() {
+        if (!started) return
+        val w = root.width; val h = root.height
+        if (w == 0 || (w == lastW && h == lastH)) return
+        lastW = w; lastH = h
+        sizeBar()
+        if (homeWrap.visibility == View.VISIBLE) { refreshHome(); applyHomeBackground() }
+        if (glanceShown) { glance?.translationX = 0f; home.translationX = -w * 0.25f; refreshGlance(false) }
+        if (grid != null) rebuildGrid()
+        if (sheet != null) closeSheet(animate = false)
+        if (findBar.visibility != View.VISIBLE) setMinimized(minimized)
+        refreshTabPill()
+    }
+
     private fun barWidth(): Int {
         val w = root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
         return minOf(w - dp(24), dp(620))
