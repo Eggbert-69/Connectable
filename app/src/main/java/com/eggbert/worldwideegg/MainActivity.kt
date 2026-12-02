@@ -211,8 +211,6 @@ class MainActivity : Activity() {
         window.setDecorFitsSystemWindows(false)
         window.statusBarColor = Color.TRANSPARENT
         window.navigationBarColor = Color.TRANSPARENT
-        window.insetsController?.setSystemBarsAppearance(0,
-            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS)
 
         root = FrameLayout(this).apply { setBackgroundColor(Color.parseColor("#141210")) }
 
@@ -313,6 +311,8 @@ class MainActivity : Activity() {
             ins
         }
         setContentView(root)
+        window.insetsController?.setSystemBarsAppearance(0,
+            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS)
     }
 
     /** Bubble width: full width on the cover screen, a comfy centred bubble when unfolded. */
