@@ -71,6 +71,11 @@ class Prefs(context: Context) {
         get() = p.getBoolean("ublock", false)
         set(v) = p.edit().putBoolean("ublock", v).apply()
 
+    /** "dark" = ask sites for dark mode, "force" = darken every site (Dark Reader), "off" = light pages */
+    var darkMode: String
+        get() = p.getString("dark_mode", "dark") ?: "dark"
+        set(v) = p.edit().putString("dark_mode", v).apply()
+
     var themeId: String
         get() = p.getString("theme", "garden") ?: "garden"
         set(v) = p.edit().putString("theme", v).apply()

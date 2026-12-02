@@ -16,6 +16,17 @@ object Gecko {
     private var rt: GeckoRuntime? = null
     private const val UBLOCK = "https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi"
     private const val UBLOCK_ID = "uBlock0@raymondhill.net"
+    private const val DARKREADER = "https://addons.mozilla.org/firefox/downloads/latest/darkreader/latest.xpi"
+    private const val DARKREADER_ID = "addon@darkreader.org"
+
+    fun colorScheme(c: Context) =
+        if (Prefs(c).darkMode == "off") GeckoRuntimeSettings.COLOR_SCHEME_SYSTEM else GeckoRuntimeSettings.COLOR_SCHEME_DARK
+
+    /** Applies the dark-mode setting right away. */
+    fun applyDarkMode(c: Context) {
+        runtime(c).settings.preferredColorScheme = colorScheme(c)
+        syncExtensions(c)
+    }
 
     fun runtime(c: Context): GeckoRuntime {
         rt?.let { return it }
@@ -30,6 +41,7 @@ object Gecko {
             .consoleOutput(false)
             .aboutConfigEnabled(true)
             .loginAutofillEnabled(true)
+            .preferredColorScheme(colorScheme(c))
             .build()
         val r = GeckoRuntime.create(c.applicationContext, settings)
         rt = r
@@ -46,20 +58,24 @@ object Gecko {
         return r
     }
 
-    /** Installs or removes uBlock Origin to match the ad-block setting. */
-    fun syncAdBlock(c: Context) {
+    fun syncAdBlock(c: Context) = syncExtensions(c)
+
+    /** Installs or removes uBlock Origin and Dark Reader to match the settings. */
+    fun syncExtensions(c: Context) {
         val prefs = Prefs(c)
         val ctl = runtime(c).webExtensionController
         ctl.list().accept({ list ->
-            val ub = list?.firstOrNull { it.id == UBLOCK_ID }
-            if (prefs.adBlock && ub == null) {
-                ctl.install(UBLOCK).accept({ prefs.ublockInstalled = true }, { e -> Log.w("WWE", "uBlock install failed", e) })
-            } else if (!prefs.adBlock && ub != null) {
-                ctl.uninstall(ub).accept({ prefs.ublockInstalled = false }, { })
-            } else if (prefs.adBlock && ub != null) {
-                prefs.ublockInstalled = true
-                ctl.update(ub)
+            fun sync(id: String, url: String, want: Boolean, done: (Boolean) -> Unit) {
+                val ext = list?.firstOrNull { it.id == id }
+                when {
+                    want && ext == null -> ctl.install(url).accept({ done(true) }, { e -> Log.w("Connectable", "install $id failed", e) })
+                    !want && ext != null -> ctl.uninstall(ext).accept({ done(false) }, { })
+                    want && ext != null -> { done(true); ctl.update(ext) }
+                    else -> done(false)
+                }
             }
+            sync(UBLOCK_ID, UBLOCK, prefs.adBlock) { prefs.ublockInstalled = it }
+            sync(DARKREADER_ID, DARKREADER, prefs.darkMode == "force") { }
         }, { })
     }
 
@@ -84,6 +100,7 @@ class Tab(var url: String, var title: String = "", var lastUsed: Long = System.c
     var parentId: Long = -1
     var lastScrollY = 0
     var stateJson: String? = null
+    var thumb: android.graphics.Bitmap? = null
 
     val label get() = title.ifBlank { if (url.isBlank()) "New tab" else host(url) }
 
