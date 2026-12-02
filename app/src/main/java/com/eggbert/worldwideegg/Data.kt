@@ -103,6 +103,14 @@ class Prefs(context: Context) {
         get() = p.getInt("bg_interval", 60)
         set(v) = p.edit().putInt("bg_interval", v).apply()
 
+    var icsUrl: String
+        get() = p.getString("ics_url", "") ?: ""
+        set(v) = p.edit().putString("ics_url", v.trim()).apply()
+
+    var workCache: String
+        get() = p.getString("work_cache", "[]") ?: "[]"
+        set(v) = p.edit().putString("work_cache", v).apply()
+
     var themeId: String
         get() = p.getString("theme", "garden") ?: "garden"
         set(v) = p.edit().putString("theme", v).apply()

@@ -64,8 +64,12 @@ class SwipeUpFrame(c: android.content.Context, private val onSwipeUp: () -> Unit
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
-        if (e.actionMasked == MotionEvent.ACTION_MOVE || e.actionMasked == MotionEvent.ACTION_UP) {
-            if (!fired) {
+        // Only a real upward swipe that started on the bar gets here (via onInterceptTouchEvent).
+        // Plain taps on the empty space around the bar fall through to the web page.
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) return false
+        if (!fired && (e.actionMasked == MotionEvent.ACTION_MOVE || e.actionMasked == MotionEvent.ACTION_UP)) {
+            val dy = e.rawY - downY
+            if (dy < -slop * 2.5f) {
                 fired = true
                 performHapticFeedback(android.view.HapticFeedbackConstants.CONTEXT_CLICK)
                 animate().translationY(-dp(14f)).setDuration(90).withEndAction {
@@ -78,4 +82,28 @@ class SwipeUpFrame(c: android.content.Context, private val onSwipeUp: () -> Unit
     }
 
     private fun dp(v: Float) = v * resources.displayMetrics.density
+}
+
+/** Watches touches (without taking them) for a sideways swipe across the home screen. */
+class HSwipe(private val c: android.content.Context, private val excluded: () -> View?, private val onSwipe: (left: Boolean) -> Unit) {
+    private var x0 = 0f; private var y0 = 0f; private var skip = false
+    private val min get() = 90 * c.resources.displayMetrics.density
+
+    fun feed(e: MotionEvent) {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                x0 = e.rawX; y0 = e.rawY
+                skip = excluded()?.let { v ->
+                    if (!v.isShown) false else {
+                        val r = android.graphics.Rect(); v.getGlobalVisibleRect(r); r.contains(x0.toInt(), y0.toInt())
+                    }
+                } ?: false
+            }
+            MotionEvent.ACTION_UP -> {
+                if (skip) return
+                val dx = e.rawX - x0; val dy = e.rawY - y0
+                if (abs(dx) > min && abs(dx) > abs(dy) * 1.6f) onSwipe(dx < 0)
+            }
+        }
+    }
 }

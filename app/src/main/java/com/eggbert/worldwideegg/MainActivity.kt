@@ -57,6 +57,7 @@ class MainActivity : Activity() {
         const val REQ_PERM = 12
         const val REQ_IMPORT = 13
         const val REQ_BG = 15
+        const val REQ_CAL = 16
         private const val MAX_LIVE_SESSIONS = 6
     }
 
@@ -102,6 +103,7 @@ class MainActivity : Activity() {
     private lateinit var homeBgB: android.widget.ImageView
     private lateinit var homeScrim: View
     private var bgIndex = 0
+    private lateinit var homeSwipe: HSwipe
     private val bgTick = Runnable { nextBackground(animate = true) }
     private var updateDownloadId = -1L
     private var updateReceiver: BroadcastReceiver? = null
@@ -160,6 +162,14 @@ class MainActivity : Activity() {
         started = true
     }
 
+    override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+        if (started && ::homeWrap.isInitialized && homeWrap.visibility == View.VISIBLE && sheet == null && grid == null && !urlField.hasFocus()) {
+            val r = android.graphics.Rect(); barHolder.getGlobalVisibleRect(r)
+            if (!(ev.actionMasked == android.view.MotionEvent.ACTION_DOWN && r.contains(ev.rawX.toInt(), ev.rawY.toInt()))) homeSwipe.feed(ev)
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (started) handleIntent(intent)
@@ -170,6 +180,7 @@ class MainActivity : Activity() {
         if (!started) return
         autoPark()
         refreshTabPill()
+        if (glanceShown) refreshGlance(fetch = false)
         Thread {
             val r = try { Updater.check(this) } catch (_: Throwable) { null }
             main.post { menuBtn.setTextColor(if (r != null) Ui.LABEL else Ui.TEXT); menuBtn.text = if (r != null) "⋯•" else "⋯" }
@@ -204,6 +215,7 @@ class MainActivity : Activity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_PERM) prompts.onAndroidPermissionResult(grantResults.isNotEmpty() && grantResults.all { it == 0 })
+        if (requestCode == REQ_CAL) refreshGlance(fetch = false)
     }
 
     private fun handleIntent(i: Intent?): Boolean {
@@ -242,13 +254,16 @@ class MainActivity : Activity() {
         homeWrap.addView(homeBgA, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         homeWrap.addView(homeBgB, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         homeWrap.addView(homeScrim, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-        homeCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
+        homeCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL }
         home = ScrollView(this).apply {
             addView(homeCol, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             isVerticalScrollBarEnabled = false; isFillViewport = true
         }
         homeWrap.addView(home, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         root.addView(homeWrap, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        buildGlance()
+        homeWrap.isClickable = false
+        homeSwipe = HSwipe(this, { cardsRow }) { left -> if (left && !glanceShown) showGlance(true) else if (!left && glanceShown) showGlance(false) }
 
         progress = View(this).apply {
             setBackgroundColor(Color.parseColor("#F0C890")); pivotX = 0f; scaleX = 0f; alpha = 0f
@@ -359,7 +374,7 @@ class MainActivity : Activity() {
             statusInset = bars.top
             bottomInset = maxOf(bars.bottom, ime.bottom)
             navInset = bars.bottom
-            home.setPadding(0, statusInset + dp(56), 0, navInset + dp(96))
+            home.setPadding(0, statusInset + dp(24), 0, navInset + dp(96))
             (gecko.layoutParams as FrameLayout.LayoutParams).topMargin = if (fullscreen) 0 else statusInset
             (progress.layoutParams as FrameLayout.LayoutParams).topMargin = statusInset
             (tabPill.layoutParams as FrameLayout.LayoutParams).apply { topMargin = statusInset + dp(8); marginEnd = dp(12) }
@@ -374,11 +389,15 @@ class MainActivity : Activity() {
     }
 
     /** Bubble width: full width on the cover screen, a comfy centred bubble when unfolded. */
-    private fun sizeBar() {
+    private fun barWidth(): Int {
         val w = root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
-        val barW = minOf(w - dp(24), dp(620))
+        return minOf(w - dp(24), dp(620))
+    }
+
+    private fun sizeBar() {
+        val barW = barWidth()
         (barHolder.layoutParams as FrameLayout.LayoutParams).apply {
-            width = barW; bottomMargin = bottomInset + dp(10)
+            width = if (minimized) WRAP_CONTENT else barW; bottomMargin = bottomInset + dp(10)
         }
         (suggestScroll.layoutParams as FrameLayout.LayoutParams).apply {
             width = barW; bottomMargin = bottomInset + dp(10) + dp(54) + dp(8)
@@ -395,7 +414,11 @@ class MainActivity : Activity() {
         TransitionManager.beginDelayedTransition(root, t)
         barFull.visibility = if (min) View.GONE else View.VISIBLE
         barMini.visibility = if (min) View.VISIBLE else View.GONE
-        (barHolder.layoutParams as FrameLayout.LayoutParams).height = if (min) dp(30) else dp(54)
+        // shrunk: the holder hugs the little pill so it doesn't cover buttons on the page (cookie banners etc.)
+        (barHolder.layoutParams as FrameLayout.LayoutParams).apply {
+            height = if (min) dp(30) else dp(54)
+            width = if (min) WRAP_CONTENT else barWidth()
+        }
         barHolder.requestLayout()
         if (!min) barFull.apply { scaleX = 0.94f; scaleY = 0.94f; animate().scaleX(1f).scaleY(1f).setDuration(300).setInterpolator(Ui.bounce).start() }
     }
@@ -815,6 +838,7 @@ class MainActivity : Activity() {
             sheet != null -> closeSheet()
             findBar.visibility == View.VISIBLE -> closeFind()
             grid != null -> closeGrid(active)
+            glanceShown -> showGlance(false)
             urlField.hasFocus() -> hideKeyboard()
             t?.canGoBack == true -> t.session?.goBack()
             t != null && t.parentId >= 0 && tabs.any { it.id == t.parentId } -> closeTab(t)
@@ -1663,7 +1687,10 @@ class MainActivity : Activity() {
                 homeWrap.animate().alpha(1f).setDuration(200).start()
                 nextBackground(animate = false)
             } else scheduleBg()
-        } else homeWrap.visibility = View.GONE
+        } else {
+            homeWrap.visibility = View.GONE
+            if (glanceShown) { glanceShown = false; glance?.visibility = View.GONE; home.translationX = 0f; home.alpha = 1f }
+        }
     }
 
     // ---- home background: your photos (rotating), a theme glow, or plain
@@ -1777,190 +1804,346 @@ class MainActivity : Activity() {
         if (!::homeCol.isInitialized) return
         homeCol.removeAllViews()
         val w = root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
-        val colW = minOf(w - dp(32), dp(640))
-        fun add(v: View, top: Int = 0) = homeCol.addView(v, LinearLayout.LayoutParams(colW, WRAP_CONTENT).apply { topMargin = top })
+        val colW = minOf(w - dp(32), dp(720))
+        fun add(v: View, top: Int = 0) = homeCol.addView(v, LinearLayout.LayoutParams(colW, WRAP_CONTENT).apply { topMargin = top; gravity = Gravity.CENTER_HORIZONTAL })
 
-        add(android.widget.TextClock(this).apply {
-            format12Hour = "h:mm"; format24Hour = "H:mm"; textSize = 64f; typeface = Ui.typeface(true); setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER; setShadowLayer(14f, 0f, 2f, Color.parseColor("#99000000"))
+        // ---- top: clock + date on the left, glance shortcut (the photo gets the upper half)
+        val top = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        top.addView(android.widget.TextClock(this).apply {
+            format12Hour = "h:mm"; format24Hour = "H:mm"; textSize = 60f; typeface = Ui.typeface(true); setTextColor(Color.WHITE)
+            setShadowLayer(14f, 0f, 2f, Color.parseColor("#99000000")); includeFontPadding = false
         })
-        add(Ui.text(this, java.time.LocalDate.now().format(java.time.format.DateTimeFormatter.ofPattern("EEEE, MMMM d")), 16f, bold = true)
-            .apply { gravity = Gravity.CENTER })
+        top.addView(Ui.text(this, java.time.LocalDate.now().format(java.time.format.DateTimeFormatter.ofPattern("EEEE, MMMM d")), 16f, bold = true).apply { setPadding(dp(2), dp(8), 0, 0) })
+        top.addView(Ui.text(this, "At a glance  ›", 14f, bold = true).apply {
+            background = Ui.glass(this@MainActivity, 18f, 0xE8); setPadding(dp(16), dp(10), dp(16), dp(10))
+            layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(14) }
+            setOnClickListener { showGlance(true) }; Ui.squish(this)
+        })
+        add(top)
 
-        // big search bubble
-        add(Ui.text(this, "⌕  Search ${prefs.engineName} or type a site", 16f).apply {
-            gravity = Gravity.CENTER_VERTICAL; background = Ui.glass(this@MainActivity, 28f, 0xF4)
-            setPadding(dp(22), dp(18), dp(22), dp(18)); maxLines = 1; ellipsize = TextUtils.TruncateAt.END
-            setOnClickListener { urlField.requestFocus(); showKeyboard() }
-            Ui.squish(this)
-        }, dp(24))
+        // pushes everything below into the thumb zone
+        homeCol.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f).apply { topMargin = dp(24) })
 
-        val perRow = if (colW >= dp(520)) 6 else 4
-        fun tiles(label: String, pages: List<Page>) {
-            if (pages.isEmpty()) return
-            add(Ui.text(this, label, 12.5f, bold = true, color = Ui.LABEL).apply { letterSpacing = 0.25f; setPadding(dp(6), 0, 0, dp(6)) }, dp(26))
-            val panel = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL; background = Ui.glass(this@MainActivity, 24f, 0xEC); setPadding(dp(6), dp(10), dp(6), dp(10))
-            }
-            pages.chunked(perRow).forEach { chunk ->
-                val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                chunk.forEach { p ->
-                    val cell = LinearLayout(this).apply {
-                        orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
-                        setPadding(dp(2), dp(6), dp(2), dp(6)); isClickable = true
-                        setOnClickListener { load(p.url) }
-                        layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
-                    }
-                    cell.addView(Ui.siteBubble(this, p.url, 46))
-                    cell.addView(Ui.text(this, p.title.ifBlank { host(p.url) }.take(40), 12f, color = Ui.SOFT).apply {
-                        gravity = Gravity.CENTER; maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(2), dp(6), dp(2), 0)
-                    })
-                    Ui.squish(cell)
-                    r.addView(cell)
+        val bottom = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        // ---- jump back in: page cards
+        val recent = history.items.asSequence().filter { !it.url.contains("/search?") }.distinctBy { host(it.url) }.take(8).toList()
+        if (recent.isNotEmpty()) {
+            val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(6), 0, dp(2), dp(10)) }
+            head.addView(Ui.text(this, "JUMP BACK IN", 12.5f, bold = true, color = Ui.LABEL).apply {
+                letterSpacing = 0.25f; layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+            })
+            if (parked.items.isNotEmpty()) head.addView(Ui.text(this, "⏸ Parked · ${parked.items.size}", 13f, bold = true).apply {
+                background = Ui.chip(this@MainActivity); setPadding(dp(12), dp(7), dp(12), dp(7))
+                setOnClickListener { showParked() }
+            })
+            bottom.addView(head)
+            val wide = colW >= dp(520)
+            val cardW = if (wide) (colW - dp(24)) / 3 else ((colW - dp(12)) / 2.25f).toInt()
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            recent.forEachIndexed { i, p ->
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL; isClickable = true
+                    background = Ui.glass(this@MainActivity, 22f, 0xF0); clipToOutline = true
+                    layoutParams = LinearLayout.LayoutParams(cardW, WRAP_CONTENT).apply { if (i > 0) marginStart = dp(12) }
+                    setOnClickListener { load(p.url) }
                 }
-                repeat(perRow - chunk.size) { r.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f)) }
-                panel.addView(r)
+                val thumbH = dp(104)
+                val tf = File(thumbDir, "t${(p.url.hashCode().toLong() and 0xffffffffL)}.webp")
+                val bmp = if (tf.exists()) try { android.graphics.BitmapFactory.decodeFile(tf.path) } catch (_: Throwable) { null } else null
+                if (bmp != null) {
+                    card.addView(android.widget.ImageView(this).apply {
+                        scaleType = android.widget.ImageView.ScaleType.MATRIX; setImageBitmap(bmp)
+                        addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                            val s = v.width.toFloat() / bmp.width
+                            (v as android.widget.ImageView).imageMatrix = android.graphics.Matrix().apply { setScale(s, s) }
+                        }
+                    }, LinearLayout.LayoutParams(MATCH_PARENT, thumbH))
+                } else {
+                    val ph = LinearLayout(this).apply {
+                        gravity = Gravity.CENTER; setBackgroundColor(Theme.blend(Ui.theme.glassA, Ui.theme.accent, 0.18f))
+                    }
+                    ph.addView(Ui.siteBubble(this, p.url, 48))
+                    card.addView(ph, LinearLayout.LayoutParams(MATCH_PARENT, thumbH))
+                }
+                val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(9), dp(12), dp(11)) }
+                info.addView(Ui.text(this, p.label, 14.5f, bold = true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
+                info.addView(Ui.text(this, "${host(p.url)} · ${ago(p.time)}", 12f, color = Ui.SOFT).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
+                card.addView(info)
+                Ui.squish(card)
+                row.addView(card)
             }
-            add(panel)
-        }
-        tiles("BOOKMARKS", bookmarks.items.take(perRow * 2))
+            val hs = android.widget.HorizontalScrollView(this).apply { addView(row); isHorizontalScrollBarEnabled = false; clipToPadding = false }
+            cardsRow = hs
+            bottom.addView(hs)
+        } else cardsRow = null
+
+        // ---- shortcuts: one row of circles
+        val perRow = if (colW >= dp(520)) 6 else 5
         val bookmarked = bookmarks.items.map { host(it.url) }.toSet()
         val most = history.items.take(3000).groupBy { host(it.url) }
             .filterKeys { it !in bookmarked && it.isNotBlank() }
-            .entries.sortedByDescending { it.value.size }.take(perRow * 2)
+            .entries.sortedByDescending { it.value.size }
             .map { (h, pages) -> Page("https://${Uri.parse(pages.first().url).host ?: h}/", h) }
-        tiles("MOST VISITED", most)
+        val sites = (bookmarks.items + most).distinctBy { host(it.url) }.take(perRow - 1)
+        val strip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; background = Ui.glass(this@MainActivity, 26f, 0xEC)
+            setPadding(dp(6), dp(14), dp(6), dp(12))
+        }
+        sites.forEach { p ->
+            val cell = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; isClickable = true
+                layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+                setOnClickListener { load(p.url) }
+            }
+            cell.addView(Ui.siteBubble(this, p.url, 50))
+            cell.addView(Ui.text(this, host(p.url).substringBefore('.').take(12), 12f, color = Ui.SOFT).apply {
+                gravity = Gravity.CENTER; maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(2), dp(6), dp(2), 0)
+            })
+            Ui.squish(cell); strip.addView(cell)
+        }
+        val addCell = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; isClickable = true
+            layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+            setOnClickListener { showBookmarks() }
+        }
+        addCell.addView(Ui.text(this, "★", 20f, bold = true).apply {
+            gravity = Gravity.CENTER; layoutParams = LinearLayout.LayoutParams(dp(50), dp(50))
+            background = android.graphics.drawable.GradientDrawable().apply { shape = android.graphics.drawable.GradientDrawable.OVAL; setStroke(dp(1), Color.parseColor("#99FFF1DC")) }
+        })
+        addCell.addView(Ui.text(this, "Bookmarks", 12f, color = Ui.SOFT).apply { gravity = Gravity.CENTER; setPadding(0, dp(6), 0, 0) })
+        Ui.squish(addCell); strip.addView(addCell)
+        repeat(maxOf(0, perRow - 1 - sites.size)) { strip.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f)) }
+        bottom.addView(strip, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(14) })
 
-        val recent = history.items.asSequence().filter { !it.url.contains("/search?") }.distinctBy { host(it.url) }.take(4).toList()
-        if (recent.isNotEmpty()) {
-            add(Ui.text(this, "JUMP BACK IN", 12.5f, bold = true, color = Ui.LABEL).apply { letterSpacing = 0.25f; setPadding(dp(6), 0, 0, dp(6)) }, dp(26))
-            val panel = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL; background = Ui.glass(this@MainActivity, 24f, 0xEC); setPadding(dp(4), dp(6), dp(4), dp(6))
+        if (recent.isEmpty() && bookmarks.items.isEmpty()) {
+            bottom.addView(Ui.text(this, "Tip: ⋯ › Import brings in your Edge or Chrome bookmarks. Swipe up on the bar for your tabs, or left for your glance page.", 13f, color = Ui.SOFT)
+                .apply { gravity = Gravity.CENTER; setPadding(dp(12), dp(14), dp(12), 0) })
+        }
+        add(bottom)
+    }
+
+    // ============================================================ at a glance (swipe left from home)
+
+    private var cardsRow: View? = null
+    private var glance: FrameLayout? = null
+    private var glanceShown = false
+
+    private fun showGlance(on: Boolean) {
+        val g = glance ?: return
+        if (on == glanceShown) return
+        glanceShown = on
+        val w = homeWrap.width.toFloat().takeIf { it > 0 } ?: resources.displayMetrics.widthPixels.toFloat()
+        if (on) {
+            refreshGlance(fetch = true)
+            g.visibility = View.VISIBLE; g.translationX = w
+            g.animate().translationX(0f).setDuration(320).setInterpolator(Ui.softBounce).start()
+            home.animate().translationX(-w * 0.25f).alpha(0f).setDuration(260).start()
+        } else {
+            g.animate().translationX(w).setDuration(240).withEndAction { g.visibility = View.GONE }.start()
+            home.animate().translationX(0f).alpha(1f).setDuration(280).start()
+        }
+    }
+
+    private fun buildGlance() {
+        val g = FrameLayout(this).apply { visibility = View.GONE }
+        homeWrap.addView(g, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        glance = g
+        // swipe left on home → glance, swipe right on glance → home
+        homeWrap.setOnTouchListener(null)
+    }
+
+    private fun glanceCard(title: String, action: Pair<String, () -> Unit>? = null): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; background = Ui.glass(this@MainActivity, 24f, 0xF0)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        head.addView(Ui.text(this, title, 12.5f, bold = true, color = Ui.LABEL).apply { letterSpacing = 0.25f; layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f) })
+        if (action != null) head.addView(Ui.text(this, action.first, 13f, bold = true).apply {
+            background = Ui.chip(this@MainActivity); setPadding(dp(12), dp(7), dp(12), dp(7)); setOnClickListener { action.second() }
+        })
+        card.addView(head)
+        return card
+    }
+
+    private fun glanceLine(card: LinearLayout, title: String, sub: String = "", onClick: (() -> Unit)? = null) {
+        val r = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(0, dp(10), 0, 0)
+            if (onClick != null) { isClickable = true; setOnClickListener { onClick() } }
+        }
+        r.addView(Ui.text(this, title, 15.5f, bold = true).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END })
+        if (sub.isNotBlank()) r.addView(Ui.text(this, sub, 13f, color = Ui.SOFT).apply { maxLines = 4; ellipsize = TextUtils.TruncateAt.END })
+        card.addView(r)
+    }
+
+    private fun glanceButton(card: LinearLayout, label: String, act: () -> Unit) {
+        card.addView(Ui.text(this, label, 14f, bold = true).apply {
+            background = Ui.selectedChip(this@MainActivity); setPadding(dp(16), dp(11), dp(16), dp(11)); gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(12) }
+            setOnClickListener { act() }; Ui.squish(this)
+        })
+    }
+
+    private var glanceWeather: GlanceWeather.W? = null
+
+    private fun shortTime(ms: Long): String {
+        val t = java.time.Instant.ofEpochMilli(ms).atZone(java.time.ZoneId.systemDefault())
+        val h = if (t.hour % 12 == 0) 12 else t.hour % 12
+        val ap = if (t.hour < 12) "a" else "p"
+        return if (t.minute == 0) "$h$ap" else "$h:${"%02d".format(t.minute)}$ap"
+    }
+
+    private fun dayName(ms: Long): String {
+        val d = java.time.Instant.ofEpochMilli(ms).atZone(java.time.ZoneId.systemDefault()).toLocalDate()
+        val today = java.time.LocalDate.now()
+        return when (d) {
+            today -> "Today"; today.plusDays(1) -> "Tomorrow"
+            else -> d.format(java.time.format.DateTimeFormatter.ofPattern("EEE MMM d"))
+        }
+    }
+
+    private fun workEntries(): List<GEntry> = try {
+        val a = org.json.JSONArray(prefs.workCache)
+        List(a.length()) { a.getJSONObject(it).let { o -> GEntry(o.optString("t"), o.optLong("s"), o.optLong("e"), o.optBoolean("a"), o.optString("p")) } }
+            .filter { it.end > System.currentTimeMillis() }
+    } catch (_: Exception) { emptyList() }
+
+    private fun refreshGlance(fetch: Boolean) {
+        val g = glance ?: return
+        g.removeAllViews()
+        g.setBackgroundColor((0xCC shl 24) or (Ui.theme.bg and 0xFFFFFF))
+        val w = root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val colW = minOf(w - dp(32), dp(900))
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, statusInset + dp(56), 0, navInset + dp(100)) }
+        val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val titles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f) }
+        titles.addView(Ui.text(this, "At a glance", 28f, bold = true))
+        titles.addView(Ui.text(this, java.time.LocalDate.now().format(java.time.format.DateTimeFormatter.ofPattern("EEEE, MMMM d")), 14f, color = Ui.SOFT))
+        head.addView(titles)
+        head.addView(Ui.text(this, "‹ Home", 14f, bold = true).apply {
+            background = Ui.glass(this@MainActivity, 18f, 0xE8); setPadding(dp(16), dp(10), dp(16), dp(10))
+            setOnClickListener { showGlance(false) }; Ui.squish(this)
+        })
+        col.addView(head, LinearLayout.LayoutParams(colW, WRAP_CONTENT).apply { gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(16) })
+
+        val cards = ArrayList<View>()
+
+        // Duet
+        run {
+            val c = glanceCard("CLAUDE DUET", if (DuetListener.items(this).isNotEmpty()) "Clear" to { DuetListener.clear(this); refreshGlance(false) } else null)
+            if (!DuetListener.enabled(this)) {
+                glanceLine(c, "See Duet's briefs and alerts here", "Turn on notification access for Connectable. It only keeps notifications from Claude Duet.")
+                glanceButton(c, "Turn on") {
+                    try { startActivity(Intent(android.provider.Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) } catch (_: Exception) { toast("Open Settings › Notifications › Device & app notifications") }
+                }
+            } else {
+                val items = DuetListener.items(this)
+                if (items.isEmpty()) glanceLine(c, "Nothing from Duet yet", "Its next brief or alert will show up here.")
+                items.take(3).forEach { glanceLine(c, it.title.ifBlank { "Duet" }, (it.text + "\n" + ago(it.time)).trim()) }
             }
-            recent.forEach { p ->
-                panel.addView(pageRow(Ui.siteBubble(this, p.url, 32), p.label, "${host(p.url)} · ${ago(p.time)}", onClick = { load(p.url) }, onSwipe = null))
+            glanceButton(c, "Open Duet") {
+                val pkg = DuetListener.findApp(this)
+                val i = pkg?.let { packageManager.getLaunchIntentForPackage(it) }
+                if (i != null) startActivity(i) else { showGlance(false); newTab("https://claude.ai", select = true) }
             }
-            add(panel)
+            cards += c
         }
 
-        if (parked.items.isNotEmpty()) {
-            add(Ui.text(this, "PARKED", 12.5f, bold = true, color = Ui.LABEL).apply { letterSpacing = 0.25f; setPadding(dp(6), 0, 0, dp(6)) }, dp(26))
-            val panel = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL; background = Ui.glass(this@MainActivity, 24f, 0xEC); setPadding(dp(4), dp(6), dp(4), dp(6))
+        // Work
+        run {
+            val c = glanceCard("WORK", "Link" to { askIcsLink() })
+            if (prefs.icsUrl.isBlank()) {
+                glanceLine(c, "Add your work calendar", "Paste the same iCloud link Eggclock uses (Calendar › ⓘ › Public Calendar › Share Link).")
+                glanceButton(c, "Add link") { askIcsLink() }
+            } else {
+                val shifts = workEntries()
+                if (shifts.isEmpty()) glanceLine(c, "No upcoming shifts", "")
+                shifts.take(3).forEach { e ->
+                    val now = System.currentTimeMillis()
+                    glanceLine(c, if (e.start <= now) "Now · until ${shortTime(e.end)}" else dayName(e.start),
+                        if (e.allDay) "All day" else "${shortTime(e.start)}–${shortTime(e.end)}" + (if (e.title.isNotBlank() && !e.title.equals("work", true)) " · ${e.title}" else ""))
+                }
             }
-            parked.items.take(5).forEach { p ->
-                panel.addView(pageRow(Ui.siteBubble(this, p.url, 32), p.label, "${host(p.url)} · ${ago(p.time)}",
-                    onClick = { parked.remove(p.url); active?.title = p.title; load(p.url) }, onSwipe = null))
-            }
-            add(panel)
+            cards += c
         }
-        if (bookmarks.items.isEmpty() && history.items.isEmpty()) {
-            add(Ui.text(this, "Tip: ⋯ › Import brings in your Edge or Chrome bookmarks. Swipe up on the bar for your tabs.", 13f, color = Ui.SOFT)
-                .apply { gravity = Gravity.CENTER; setPadding(dp(12), 0, dp(12), 0) }, dp(28))
-        }
-    }
 
-    // ---- find in page
-    private fun startFind() {
-        val t = active ?: return
-        if (t.session == null) return
-        setMinimized(false)
-        barFull.visibility = View.GONE; barMini.visibility = View.GONE; findBar.visibility = View.VISIBLE
-        findField.setText(""); findCount.text = ""
-        findField.requestFocus()
-        getSystemService(InputMethodManager::class.java).showSoftInput(findField, InputMethodManager.SHOW_IMPLICIT)
-    }
-
-    private fun findQuery(q: String) {
-        val f = active?.session?.finder ?: return
-        if (q.isBlank()) { f.clear(); findCount.text = ""; return }
-        f.find(q, 0).accept({ r -> main.post { findCount.text = if (r == null || r.total == 0) "0/0" else "${r.current}/${r.total}" } }, { })
-    }
-
-    private fun findNext(back: Boolean) {
-        val f = active?.session?.finder ?: return
-        if (findField.text.isBlank()) return
-        f.find(null, if (back) GeckoSession.FINDER_FIND_BACKWARDS else 0).accept({ r ->
-            main.post { findCount.text = if (r == null || r.total == 0) "0/0" else "${r.current}/${r.total}" }
-        }, { })
-    }
-
-    private fun closeFind() {
-        active?.session?.finder?.clear()
-        getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(findField.windowToken, 0)
-        findBar.visibility = View.GONE; barFull.visibility = View.VISIBLE; minimized = false
-    }
-
-    // ---- add to home screen
-    private fun addShortcut(t: Tab) {
-        try {
-            val sm = getSystemService(android.content.pm.ShortcutManager::class.java)
-            if (!sm.isRequestPinShortcutSupported) { toast("Your launcher doesn't allow adding shortcuts"); return }
-            val size = dp(96)
-            val bmp = android.graphics.Bitmap.createBitmap(size, size, android.graphics.Bitmap.Config.ARGB_8888)
-            val v = Ui.siteBubble(this, t.url, 96)
-            v.measure(View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.EXACTLY))
-            v.layout(0, 0, size, size); v.draw(android.graphics.Canvas(bmp))
-            val info = android.content.pm.ShortcutInfo.Builder(this, "site_" + t.url.hashCode())
-                .setShortLabel(t.title.ifBlank { host(t.url) }.take(24))
-                .setIcon(android.graphics.drawable.Icon.createWithBitmap(bmp))
-                .setIntent(Intent(Intent.ACTION_VIEW, Uri.parse(t.url)).setClass(this, MainActivity::class.java))
-                .build()
-            sm.requestPinShortcut(info, null)
-        } catch (e: Exception) { toast("Couldn't add a shortcut") }
-    }
-
-    // ---- save as PDF
-    private fun savePdf(t: Tab) {
-        val s = t.session ?: return
-        toast("Saving PDF…")
-        s.saveAsPdf().accept({ input ->
-            if (input == null) { main.post { toast("Couldn't save this page") }; return@accept }
-            Thread {
-                try {
-                    val name = (t.title.ifBlank { host(t.url) }).replace(Regex("""[\\/:*?"<>|]"""), " ").take(60).trim() + ".pdf"
-                    val values = android.content.ContentValues().apply {
-                        put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name)
-                        put(android.provider.MediaStore.Downloads.MIME_TYPE, "application/pdf")
+        // Movies
+        run {
+            val c = glanceCard("MOVIES")
+            if (!Movies.hasPermission(this)) {
+                glanceLine(c, "Your AMC reservations", "Allow calendar access to show the tickets the AMC app adds.")
+                glanceButton(c, "Allow calendar") { requestPermissions(arrayOf(android.Manifest.permission.READ_CALENDAR), REQ_CAL) }
+            } else {
+                val m = Movies.load(this)
+                if (m.isEmpty()) glanceLine(c, "No reservations yet", "")
+                m.take(3).forEach { e ->
+                    glanceLine(c, e.title, listOf("${dayName(e.start)} ${shortTime(e.start)}", e.place, if (e.seats.isNotBlank()) "Seats ${e.seats}" else "")
+                        .filter { it.isNotBlank() }.joinToString(" · ")) {
+                        try { startActivity(Movies.openIntent(e.eventId, e.start, e.end)) } catch (_: Exception) { }
                     }
-                    val uri = contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: throw Exception()
-                    contentResolver.openOutputStream(uri)?.use { out -> input.use { it.copyTo(out) } }
-                    main.post { toast("Saved $name to Downloads") }
-                } catch (_: Exception) { main.post { toast("Couldn't save this page") } }
-            }.start()
-        }, { main.post { toast("Couldn't save this page") } })
+                }
+            }
+            cards += c
+        }
+
+        // Weather
+        run {
+            val c = glanceCard("WEATHER")
+            val wx = glanceWeather
+            if (wx == null) glanceLine(c, "Checking…", "")
+            else { glanceLine(c, wx.now, "Today · ${wx.today}"); glanceLine(c, "Tomorrow", wx.tomorrow) }
+            cards += c
+        }
+
+        // Parked + downloads
+        run {
+            val c = glanceCard("PARKED & DOWNLOADS", "Downloads" to {
+                try { startActivity(Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Exception) { }
+            })
+            if (parked.items.isEmpty()) glanceLine(c, "No parked tabs", "Swipe a tab sideways in the tab view to park it.")
+            parked.items.take(3).forEach { p -> glanceLine(c, p.label, "${host(p.url)} · parked ${ago(p.time)}") { showGlance(false); parked.remove(p.url); active?.title = p.title; load(p.url) } }
+            cards += c
+        }
+
+        // two columns when unfolded
+        val twoCol = colW >= dp(600)
+        if (twoCol) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val left = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            val right = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            cards.forEachIndexed { i, v -> (if (i % 2 == 0) left else right).addView(v, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(14) }) }
+            row.addView(left, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(7) })
+            row.addView(right, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(7) })
+            col.addView(row, LinearLayout.LayoutParams(colW, WRAP_CONTENT).apply { gravity = Gravity.CENTER_HORIZONTAL })
+        } else cards.forEach { v -> col.addView(v, LinearLayout.LayoutParams(colW, WRAP_CONTENT).apply { gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(14) }) }
+
+        g.addView(ScrollView(this).apply { addView(col); isVerticalScrollBarEnabled = false }, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+
+        if (fetch) Thread {
+            val wx = GlanceWeather.fetch(this)
+            val url = prefs.icsUrl
+            if (url.isNotBlank()) try {
+                val list = Ics.parse(Ics.fetch(url))
+                val a = org.json.JSONArray()
+                list.forEach { e -> a.put(org.json.JSONObject().put("t", e.title).put("s", e.start).put("e", e.end).put("a", e.allDay).put("p", e.place)) }
+                prefs.workCache = a.toString()
+            } catch (_: Exception) { }
+            main.post { if (wx != null) glanceWeather = wx; if (glanceShown) refreshGlance(false) }
+        }.start()
     }
 
-    private fun toggleDesktop(t: Tab) {
-        t.desktop = !t.desktop
-        t.session?.let { s -> if (gecko.session === s) gecko.releaseSession(); s.close() }
-        t.session = null; t.stateJson = null
-        select(t)
-    }
-
-    private fun showContextMenu(t: Tab, el: GeckoSession.ContentDelegate.ContextElement) {
-        val link = el.linkUri
-        val src = el.srcUri
-        val items = ArrayList<Pair<String, () -> Unit>>()
-        if (link != null) {
-            items += "Open in new tab" to { newTab(link, select = true); Unit }
-            items += "Open in background" to { newTab(link, select = false); toast("Opened in background") }
-            items += "Copy link" to { copy(link) }
-            items += "Share link" to { share(link) }
-            items += "Bookmark link" to { bookmarks.addFront(Page(link, el.linkText ?: el.title ?: "")); toast("Bookmarked") }
-        }
-        if (src != null && el.type == GeckoSession.ContentDelegate.ContextElement.TYPE_IMAGE) {
-            items += "Open image in new tab" to { newTab(src, select = true); Unit }
-            items += "Download image" to { Downloads.url(this, src) }
-            items += "Copy image link" to { copy(src) }
-        }
-        if (items.isEmpty()) return
-        val title = link ?: src ?: ""
-        val d = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle(title.take(120))
-            .setItems(items.map { it.first }.toTypedArray()) { _, i -> items[i].second() }
-            .create()
-        d.window?.setBackgroundDrawable(Ui.glass(this, 26f, 0xF2))
+    private fun askIcsLink() {
+        val field = EditText(this).apply { setText(prefs.icsUrl); hint = "webcal://p00-caldav.icloud.com/…"; isSingleLine = true }
+        val d = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Work calendar link")
+            .setMessage("On your iPhone: Calendar › Calendars › ⓘ next to your work calendar › Public Calendar › Share Link.")
+            .setView(field)
+            .setPositiveButton("Save") { _, _ ->
+                var link = Regex("""(webcal|https?)://\S+""", RegexOption.IGNORE_CASE).find(field.text.toString())?.value ?: field.text.toString().trim()
+                link = link.replace(Regex("""^((?:webcal|https?)://)(-caldav\.icloud\.com)""", RegexOption.IGNORE_CASE), "$1p01$2")
+                prefs.icsUrl = link; refreshGlance(fetch = true)
+            }.setNegativeButton("Cancel", null).create()
+        d.window?.setBackgroundDrawable(Ui.glass(this, 26f, 0xFA))
         d.show()
     }
 
