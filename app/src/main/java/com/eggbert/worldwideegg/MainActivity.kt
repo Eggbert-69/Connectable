@@ -37,6 +37,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import android.provider.MediaStore
 import android.window.OnBackInvokedDispatcher
 import org.json.JSONArray
 import org.json.JSONObject
@@ -55,6 +56,7 @@ class MainActivity : Activity() {
         const val REQ_FILE = 11
         const val REQ_PERM = 12
         const val REQ_IMPORT = 13
+        const val REQ_BG = 15
         private const val MAX_LIVE_SESSIONS = 6
     }
 
@@ -95,6 +97,12 @@ class MainActivity : Activity() {
     private var navInset = 0
     private lateinit var home: ScrollView
     private lateinit var homeCol: LinearLayout
+    private lateinit var homeWrap: FrameLayout
+    private lateinit var homeBgA: android.widget.ImageView
+    private lateinit var homeBgB: android.widget.ImageView
+    private lateinit var homeScrim: View
+    private var bgIndex = 0
+    private val bgTick = Runnable { nextBackground(animate = true) }
     private var updateDownloadId = -1L
     private var updateReceiver: BroadcastReceiver? = null
 
@@ -189,6 +197,7 @@ class MainActivity : Activity() {
         when (requestCode) {
             REQ_FILE -> prompts.onFileResult(if (resultCode == RESULT_OK) data else null)
             REQ_IMPORT -> if (resultCode == RESULT_OK) data?.data?.let { runImport(it) }
+            REQ_BG -> if (resultCode == RESULT_OK && data != null) savePickedPhotos(data)
         }
     }
 
@@ -226,12 +235,20 @@ class MainActivity : Activity() {
         gecko = GeckoView(this)
         root.addView(gecko, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
-        homeCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL }
+        homeWrap = FrameLayout(this).apply { visibility = View.GONE }
+        homeBgA = android.widget.ImageView(this).apply { scaleType = android.widget.ImageView.ScaleType.CENTER_CROP }
+        homeBgB = android.widget.ImageView(this).apply { scaleType = android.widget.ImageView.ScaleType.CENTER_CROP; alpha = 0f }
+        homeScrim = View(this)
+        homeWrap.addView(homeBgA, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        homeWrap.addView(homeBgB, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        homeWrap.addView(homeScrim, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        homeCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
         home = ScrollView(this).apply {
-            addView(homeCol, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-            isVerticalScrollBarEnabled = false; visibility = View.GONE
+            addView(homeCol, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            isVerticalScrollBarEnabled = false; isFillViewport = true
         }
-        root.addView(home, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        homeWrap.addView(home, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        root.addView(homeWrap, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
         progress = View(this).apply {
             setBackgroundColor(Color.parseColor("#F0C890")); pivotX = 0f; scaleX = 0f; alpha = 0f
@@ -925,7 +942,7 @@ class MainActivity : Activity() {
     /** Snapshot of the page on screen, used for the tab cards. */
     private fun capture(done: (() -> Unit)? = null) {
         val t = active
-        if (t == null || t.url.isBlank() || gecko.session == null || gecko.session !== t.session || home.visibility == View.VISIBLE) { done?.invoke(); return }
+        if (t == null || t.url.isBlank() || gecko.session == null || gecko.session !== t.session || homeWrap.visibility == View.VISIBLE) { done?.invoke(); return }
         var finished = false
         val finish = { if (!finished) { finished = true; done?.invoke() } }
         main.postDelayed({ finish() }, 450)
@@ -1249,6 +1266,21 @@ class MainActivity : Activity() {
             })
             section(list, "SEARCH SUGGESTIONS")
             list.addView(chips(listOf("on" to "On", "off" to "Off"), if (prefs.suggestions) "on" else "off") { prefs.suggestions = it == "on"; showMenu(false) })
+            section(list, "HOME BACKGROUND")
+            list.addView(chips(listOf("photos" to "📷 My photos", "glow" to "Theme glow", "plain" to "Plain"), prefs.homeBg) {
+                if (it == "photos" && bgPhotos().isEmpty()) { closeSheet(); pickBackgroundPhotos() }
+                else { prefs.homeBg = it; applyHomeBackground(); if (homeWrap.visibility == View.VISIBLE) nextBackground(false); showMenu(false) }
+            })
+            if (prefs.homeBg == "photos") {
+                val n = bgPhotos().size
+                list.addView(chips(listOf("15" to "Every 15s", "60" to "Every minute", "300" to "Every 5 min", "0" to "Each visit"), prefs.bgInterval.toString()) {
+                    prefs.bgInterval = it.toInt(); scheduleBg(); showMenu(false)
+                })
+                list.addView(chips(listOf("add" to "＋ Add photos ($n)", "clear" to "Remove all"), "") {
+                    if (it == "add") { closeSheet(); pickBackgroundPhotos() }
+                    else { bgPhotos().forEach { f -> f.delete() }; prefs.homeBg = "glow"; applyHomeBackground(); showMenu(false) }
+                })
+            }
             section(list, "THEME")
             list.addView(themePicker())
 
@@ -1322,7 +1354,8 @@ class MainActivity : Activity() {
         urlField.typeface = Ui.typeface(false)
         engineChip.typeface = Ui.typeface(true)
         barMini.typeface = Ui.typeface(true)
-        home.setBackgroundColor(Ui.theme.bg)
+        homeWrap.setBackgroundColor(Ui.theme.bg)
+        applyHomeBackground()
     }
 
     // ============================================================ theme studio (ported from Eggiku)
@@ -1622,13 +1655,122 @@ class MainActivity : Activity() {
 
     private fun showHome(on: Boolean) {
         gecko.visibility = if (on) View.INVISIBLE else View.VISIBLE
+        main.removeCallbacks(bgTick)
         if (on) {
             refreshHome()
-            if (home.visibility != View.VISIBLE) {
-                home.visibility = View.VISIBLE; home.alpha = 0f
-                home.animate().alpha(1f).setDuration(200).start()
+            if (homeWrap.visibility != View.VISIBLE) {
+                homeWrap.visibility = View.VISIBLE; homeWrap.alpha = 0f
+                homeWrap.animate().alpha(1f).setDuration(200).start()
+                nextBackground(animate = false)
+            } else scheduleBg()
+        } else homeWrap.visibility = View.GONE
+    }
+
+    // ---- home background: your photos (rotating), a theme glow, or plain
+    private val bgDir get() = File(filesDir, "home_bg").apply { mkdirs() }
+    private fun bgPhotos() = (bgDir.listFiles()?.filter { it.name.endsWith(".jpg") } ?: emptyList()).sortedBy { it.name }
+
+    private fun applyHomeBackground() {
+        if (!::homeWrap.isInitialized) return
+        val th = Ui.theme
+        val photos = prefs.homeBg == "photos" && bgPhotos().isNotEmpty()
+        if (!photos) {
+            homeBgA.setImageDrawable(null); homeBgB.setImageDrawable(null); homeBgB.alpha = 0f
+            homeBgA.scaleX = 1f; homeBgA.scaleY = 1f
+            homeBgA.background = if (prefs.homeBg == "plain") null else glowDrawable(th)
+        } else homeBgA.background = null
+        // darken the top and bottom so text stays readable over photos
+        homeScrim.background = android.graphics.drawable.GradientDrawable(android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
+            if (photos) intArrayOf(0xB3000000.toInt(), 0x33000000, 0x40000000, 0xCC000000.toInt()) else intArrayOf(0, 0))
+    }
+
+    /** Soft blobs of the theme's colours, so the empty space isn't flat. */
+    private fun glowDrawable(th: Theme): android.graphics.drawable.Drawable {
+        fun blob(color: Int, cx: Float, cy: Float, r: Float) = android.graphics.drawable.GradientDrawable().apply {
+            gradientType = android.graphics.drawable.GradientDrawable.RADIAL_GRADIENT
+            colors = intArrayOf((0x66 shl 24) or (color and 0xFFFFFF), (0x00 shl 24) or (color and 0xFFFFFF))
+            setGradientCenter(cx, cy); gradientRadius = r * resources.displayMetrics.widthPixels
+        }
+        val base = android.graphics.drawable.GradientDrawable(android.graphics.drawable.GradientDrawable.Orientation.TL_BR,
+            intArrayOf(th.bg, Theme.blend(th.bg, th.glassB, 0.5f), th.bg))
+        return android.graphics.drawable.LayerDrawable(arrayOf(base,
+            blob(th.accent, 0.15f, 0.12f, 0.9f), blob(th.glassB, 0.9f, 0.45f, 0.8f), blob(th.label, 0.3f, 0.95f, 0.85f)))
+    }
+
+    private fun scheduleBg() {
+        main.removeCallbacks(bgTick)
+        val secs = prefs.bgInterval
+        if (secs > 0 && prefs.homeBg == "photos" && bgPhotos().size > 1 && homeWrap.visibility == View.VISIBLE)
+            main.postDelayed(bgTick, secs * 1000L)
+    }
+
+    /** Cross-fades to the next photo with a slow drift, like a photo frame. */
+    private fun nextBackground(animate: Boolean) {
+        applyHomeBackground()
+        val photos = bgPhotos()
+        if (prefs.homeBg != "photos" || photos.isEmpty()) return
+        bgIndex = (bgIndex + 1) % photos.size
+        val file = photos[bgIndex]
+        Thread {
+            val bmp = try {
+                val o = android.graphics.BitmapFactory.Options().apply { inPreferredConfig = android.graphics.Bitmap.Config.RGB_565 }
+                android.graphics.BitmapFactory.decodeFile(file.path, o)
+            } catch (_: Throwable) { null }
+            main.post {
+                if (bmp == null) return@post
+                val (front, back) = if (homeBgB.alpha > 0.5f) homeBgB to homeBgA else homeBgA to homeBgB
+                back.setImageBitmap(bmp)
+                back.scaleX = 1f; back.scaleY = 1f
+                val drift = (prefs.bgInterval.takeIf { it > 0 } ?: 20) * 1000L
+                back.animate().scaleX(1.08f).scaleY(1.08f).setDuration(drift + 1500).setInterpolator(android.view.animation.LinearInterpolator()).start()
+                if (animate) {
+                    back.alpha = 0f
+                    back.animate().alpha(1f).setDuration(1200).start()
+                    front.animate().alpha(0f).setDuration(1200).start()
+                } else { back.alpha = 1f; front.alpha = 0f }
+                scheduleBg()
             }
-        } else home.visibility = View.GONE
+        }.start()
+    }
+
+    private fun pickBackgroundPhotos() {
+        val max = try { minOf(40, MediaStore.getPickImagesMaxLimit()) } catch (_: Throwable) { 40 }
+        val i = Intent(MediaStore.ACTION_PICK_IMAGES).setType("image/*").putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, max)
+        try { startActivityForResult(i, REQ_BG) } catch (_: Exception) {
+            try { startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).setType("image/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), REQ_BG) }
+            catch (_: Exception) { toast("No photo picker found") }
+        }
+    }
+
+    private fun savePickedPhotos(data: Intent) {
+        val uris = ArrayList<Uri>()
+        data.clipData?.let { cd -> for (k in 0 until cd.itemCount) uris += cd.getItemAt(k).uri }
+        data.data?.let { if (uris.isEmpty()) uris += it }
+        if (uris.isEmpty()) return
+        toast("Adding ${uris.size} photo${if (uris.size == 1) "" else "s"}…")
+        Thread {
+            var n = 0
+            val longSide = maxOf(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels).coerceAtMost(2200)
+            uris.forEachIndexed { i, u ->
+                try {
+                    val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    contentResolver.openInputStream(u)?.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) }
+                    var sample = 1
+                    while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= longSide) sample *= 2
+                    val bmp = contentResolver.openInputStream(u)?.use {
+                        android.graphics.BitmapFactory.decodeStream(it, null, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample })
+                    } ?: return@forEachIndexed
+                    File(bgDir, "p_${System.currentTimeMillis()}_$i.jpg").outputStream().use { bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 86, it) }
+                    n++
+                } catch (_: Exception) { }
+            }
+            main.post {
+                prefs.homeBg = "photos"
+                toast("Added $n photo${if (n == 1) "" else "s"} to your home screen")
+                if (homeWrap.visibility == View.VISIBLE) nextBackground(animate = true) else applyHomeBackground()
+                if (sheet != null) showMenu(false)
+            }
+        }.start()
     }
 
     private fun refreshHome() {
@@ -1638,9 +1780,12 @@ class MainActivity : Activity() {
         val colW = minOf(w - dp(32), dp(640))
         fun add(v: View, top: Int = 0) = homeCol.addView(v, LinearLayout.LayoutParams(colW, WRAP_CONTENT).apply { topMargin = top })
 
-        add(Ui.text(this, "Connectable", 30f, bold = true).apply { gravity = Gravity.CENTER })
-        add(Ui.text(this, java.time.LocalDate.now().format(java.time.format.DateTimeFormatter.ofPattern("EEEE, MMMM d")), 14f, color = Ui.SOFT)
-            .apply { gravity = Gravity.CENTER }, dp(4))
+        add(android.widget.TextClock(this).apply {
+            format12Hour = "h:mm"; format24Hour = "H:mm"; textSize = 64f; typeface = Ui.typeface(true); setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER; setShadowLayer(14f, 0f, 2f, Color.parseColor("#99000000"))
+        })
+        add(Ui.text(this, java.time.LocalDate.now().format(java.time.format.DateTimeFormatter.ofPattern("EEEE, MMMM d")), 16f, bold = true)
+            .apply { gravity = Gravity.CENTER })
 
         // big search bubble
         add(Ui.text(this, "⌕  Search ${prefs.engineName} or type a site", 16f).apply {
@@ -1685,6 +1830,18 @@ class MainActivity : Activity() {
             .entries.sortedByDescending { it.value.size }.take(perRow * 2)
             .map { (h, pages) -> Page("https://${Uri.parse(pages.first().url).host ?: h}/", h) }
         tiles("MOST VISITED", most)
+
+        val recent = history.items.asSequence().filter { !it.url.contains("/search?") }.distinctBy { host(it.url) }.take(4).toList()
+        if (recent.isNotEmpty()) {
+            add(Ui.text(this, "JUMP BACK IN", 12.5f, bold = true, color = Ui.LABEL).apply { letterSpacing = 0.25f; setPadding(dp(6), 0, 0, dp(6)) }, dp(26))
+            val panel = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; background = Ui.glass(this@MainActivity, 24f, 0xEC); setPadding(dp(4), dp(6), dp(4), dp(6))
+            }
+            recent.forEach { p ->
+                panel.addView(pageRow(Ui.siteBubble(this, p.url, 32), p.label, "${host(p.url)} · ${ago(p.time)}", onClick = { load(p.url) }, onSwipe = null))
+            }
+            add(panel)
+        }
 
         if (parked.items.isNotEmpty()) {
             add(Ui.text(this, "PARKED", 12.5f, bold = true, color = Ui.LABEL).apply { letterSpacing = 0.25f; setPadding(dp(6), 0, 0, dp(6)) }, dp(26))
@@ -1835,7 +1992,10 @@ class MainActivity : Activity() {
         Thread {
             val r = try { Updater.check(this, 0L) } catch (_: Throwable) { null }
             main.post {
-                if (r == null) toast("You're up to date") else { menuBtn.text = "⋯•"; menuBtn.setTextColor(Ui.LABEL); showMenu(false) }
+                if (r == null) toast(when {
+                    Updater.lastError.isNotBlank() -> "Couldn't check: ${Updater.lastError}"
+                    else -> "Up to date · you're on build ${Updater.installedBuild(this)}" + (if (Updater.lastSeenBuild > 0) ", newest is ${Updater.lastSeenBuild}" else "")
+                }) else { menuBtn.text = "⋯•"; menuBtn.setTextColor(Ui.LABEL); showMenu(false) }
             }
         }.start()
     }

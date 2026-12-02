@@ -95,6 +95,14 @@ class Prefs(context: Context) {
         get() = p.getBoolean("suggest", true)
         set(v) = p.edit().putBoolean("suggest", v).apply()
 
+    var homeBg: String
+        get() = p.getString("home_bg", "glow") ?: "glow"
+        set(v) = p.edit().putString("home_bg", v).apply()
+
+    var bgInterval: Int
+        get() = p.getInt("bg_interval", 60)
+        set(v) = p.edit().putInt("bg_interval", v).apply()
+
     var themeId: String
         get() = p.getString("theme", "garden") ?: "garden"
         set(v) = p.edit().putString("theme", v).apply()
