@@ -1,0 +1,47 @@
+package com.eggbert.worldwideegg
+
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import kotlin.math.abs
+
+/** Swipe a row sideways to act on it (park / delete). Taps still go through. */
+class Swipe(private val row: View, private val onSwiped: () -> Unit) : View.OnTouchListener {
+    private var downX = 0f; private var downY = 0f
+    private var dragging = false
+    private val slop = ViewConfiguration.get(row.context).scaledTouchSlop
+
+    override fun onTouch(v: View, e: MotionEvent): Boolean {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> { downX = e.rawX; downY = e.rawY; dragging = false }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = e.rawX - downX; val dy = e.rawY - downY
+                if (!dragging && abs(dx) > slop * 1.5f && abs(dx) > abs(dy) * 1.4f) {
+                    dragging = true
+                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                    v.isPressed = false
+                    v.cancelLongPress()
+                }
+                if (dragging) {
+                    v.translationX = dx
+                    v.alpha = 1f - (abs(dx) / v.width).coerceIn(0f, 0.8f)
+                    return true
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (dragging) {
+                    val dx = e.rawX - downX
+                    if (abs(dx) > v.width * 0.33f && e.actionMasked == MotionEvent.ACTION_UP) {
+                        v.animate().translationX(if (dx > 0) v.width.toFloat() else -v.width.toFloat()).alpha(0f)
+                            .setDuration(160).withEndAction { onSwiped() }.start()
+                    } else {
+                        v.animate().translationX(0f).alpha(1f).setDuration(260).setInterpolator(Ui.bounce).start()
+                    }
+                    dragging = false
+                    return true
+                }
+            }
+        }
+        return false
+    }
+}

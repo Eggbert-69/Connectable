@@ -1,8 +1,0 @@
-org.mozilla.geckoview.WebExtension$PermissionPromptResponse
-org.mozilla.geckoview.GeckoSession$PermissionDelegate$MediaSource
-org.mozilla.geckoview.GeckoSessionSettings$Builder
-org.mozilla.geckoview.GeckoSession$SessionState
-org.mozilla.geckoview.ContentBlocking$AntiTracking
-org.mozilla.geckoview.ContentBlocking$EtpLevel
-org.mozilla.geckoview.ContentBlocking$CookieBehavior
-org.mozilla.geckoview.GeckoResult
