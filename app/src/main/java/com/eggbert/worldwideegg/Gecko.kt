@@ -42,6 +42,7 @@ object Gecko {
             .aboutConfigEnabled(true)
             .loginAutofillEnabled(true)
             .preferredColorScheme(colorScheme(c))
+            .fontSizeFactor(Prefs(c).textSize / 100f)
             .build()
         val r = GeckoRuntime.create(c.applicationContext, settings)
         rt = r
@@ -79,8 +80,9 @@ object Gecko {
         }, { })
     }
 
-    fun newSession(desktop: Boolean): GeckoSession = GeckoSession(
+    fun newSession(desktop: Boolean, private: Boolean = false): GeckoSession = GeckoSession(
         GeckoSessionSettings.Builder()
+            .usePrivateMode(private)
             .useTrackingProtection(true)
             .suspendMediaWhenInactive(false)
             .userAgentMode(if (desktop) GeckoSessionSettings.USER_AGENT_MODE_DESKTOP else GeckoSessionSettings.USER_AGENT_MODE_MOBILE)
@@ -101,8 +103,10 @@ class Tab(var url: String, var title: String = "", var lastUsed: Long = System.c
     var lastScrollY = 0
     var stateJson: String? = null
     var thumb: android.graphics.Bitmap? = null
+    var private = false
+    var secure = true
 
-    val label get() = title.ifBlank { if (url.isBlank()) "New tab" else host(url) }
+    val label get() = (if (private) "Private · " else "") + title.ifBlank { if (url.isBlank()) "New tab" else host(url) }
 
     companion object { private var nextId = 1L }
 }

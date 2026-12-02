@@ -76,6 +76,25 @@ class Prefs(context: Context) {
         get() = p.getString("dark_mode", "dark") ?: "dark"
         set(v) = p.edit().putString("dark_mode", v).apply()
 
+    var style: Style
+        get() = Style.of(p.getString("style", null))
+        set(v) = p.edit().putString("style", v.json().toString()).apply()
+
+    var customThemes: List<Theme>
+        get() = try {
+            val a = org.json.JSONArray(p.getString("custom_themes", "[]"))
+            List(a.length()) { Theme.of(a.getJSONObject(it)) }
+        } catch (_: Exception) { emptyList() }
+        set(v) { val a = org.json.JSONArray(); v.forEach { a.put(it.json()) }; p.edit().putString("custom_themes", a.toString()).apply() }
+
+    var textSize: Int
+        get() = p.getInt("text_size", 100)
+        set(v) = p.edit().putInt("text_size", v).apply()
+
+    var suggestions: Boolean
+        get() = p.getBoolean("suggest", true)
+        set(v) = p.edit().putBoolean("suggest", v).apply()
+
     var themeId: String
         get() = p.getString("theme", "garden") ?: "garden"
         set(v) = p.edit().putString("theme", v).apply()

@@ -84,6 +84,9 @@ class MainActivity : Activity() {
     private lateinit var suggestScroll: ScrollView
     private lateinit var suggestList: LinearLayout
     private var sheet: FrameLayout? = null
+    private lateinit var findBar: LinearLayout
+    private lateinit var findField: EditText
+    private lateinit var findCount: TextView
 
     private var minimized = false
     private var fullscreen = false
@@ -134,6 +137,8 @@ class MainActivity : Activity() {
         parked = PageList(this, "parked", 2000)
         runtime = Gecko.runtime(this)
         prompts = Prompts(this)
+        Themes.custom = prefs.customThemes
+        Ui.style = prefs.style
         Ui.theme = Themes.byId(prefs.themeId)
 
         buildUi()
@@ -296,6 +301,31 @@ class MainActivity : Activity() {
         barFull.addView(engineChip); barFull.addView(urlField); barFull.addView(starBtn); barFull.addView(menuBtn)
         barHolder.addView(barFull, FrameLayout.LayoutParams(MATCH_PARENT, dp(54)))
 
+        findBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), 0, dp(6), 0); elevation = dp(10).toFloat(); visibility = View.GONE
+        }
+        findField = EditText(this).apply {
+            background = null; textSize = 16f; setTextColor(Color.WHITE); setHintTextColor(Color.parseColor("#99F2E8DA"))
+            hint = "Find in page"; isSingleLine = true
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            layoutParams = LinearLayout.LayoutParams(0, MATCH_PARENT, 1f)
+            setOnEditorActionListener { _, _, _ -> findNext(false); true }
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(e: Editable?) { findQuery(e?.toString() ?: "") }
+            })
+        }
+        findCount = Ui.text(this, "", 13f, color = Ui.SOFT).apply { setPadding(dp(6), 0, dp(6), 0) }
+        findBar.addView(findField); findBar.addView(findCount)
+        listOf("▲" to { findNext(true) }, "▼" to { findNext(false) }, "×" to { closeFind() }).forEach { (lbl, act) ->
+            findBar.addView(Ui.text(this, lbl, 18f, bold = true).apply {
+                gravity = Gravity.CENTER; layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)); setOnClickListener { act() }
+            })
+        }
+        barHolder.addView(findBar, FrameLayout.LayoutParams(MATCH_PARENT, dp(54)))
+
         barMini = Ui.text(this, "", 12.5f, bold = true).apply {
             gravity = Gravity.CENTER
             setPadding(dp(14), 0, dp(14), 0); visibility = View.GONE
@@ -372,7 +402,10 @@ class MainActivity : Activity() {
         if (!urlField.hasFocus()) {
             urlField.setText(if (t == null || t.url.isBlank()) "" else host(t.url))
         }
-        barMini.text = if (t == null || t.url.isBlank()) "New tab" else host(t.url)
+        barMini.text = when {
+            t == null || t.url.isBlank() -> if (t?.private == true) "Private · New tab" else "New tab"
+            else -> (if (t.private) "🕶 " else "") + (if (t.url.startsWith("https") && t.secure) "🔒 " else if (t.url.startsWith("http:")) "⚠ " else "") + host(t.url)
+        }
         starBtn.text = if (t != null && bookmarks.contains(t.url)) "★" else "☆"
         starBtn.setTextColor(if (starBtn.text == "★") Ui.LABEL else Ui.TEXT)
         engineChip.text = if (prefs.engine == "bing") "B" else "G"
@@ -474,6 +507,20 @@ class MainActivity : Activity() {
             parked.items.take(4).forEach { p -> rows += Triple("⏸  ${p.label}", "Parked · " + host(p.url)) { hideKeyboard(); unpark(p) } }
         }
         rows.take(12).forEach { (title, sub, act) -> suggestList.addView(row(title, sub) { act() }) }
+        if (query.length >= 2 && prefs.suggestions && active?.private != true) {
+            val engine = prefs.engine
+            Thread {
+                val list = Suggest.fetch(engine, query)
+                main.post {
+                    if (!urlField.hasFocus() || urlField.text.toString().trim() != query || list.isEmpty()) return@post
+                    // place them right under the "search for" row
+                    val at = minOf(suggestList.childCount, 2)
+                    list.reversed().forEach { sq ->
+                        suggestList.addView(row("⌕  $sq", null) { hideKeyboard(); load(prefs.searchUrl(sq)) }, at)
+                    }
+                }
+            }.start()
+        }
         suggestScroll.visibility = if (rows.isEmpty()) View.GONE else View.VISIBLE
         sizeBar()
     }
@@ -495,8 +542,9 @@ class MainActivity : Activity() {
 
     // ============================================================ tabs
 
-    private fun newTab(url: String, select: Boolean, after: Tab? = active): Tab {
+    private fun newTab(url: String, select: Boolean, after: Tab? = active, private: Boolean = false): Tab {
         val t = Tab(url)
+        t.private = private
         val idx = after?.let { tabs.indexOf(it) + 1 } ?: tabs.size
         tabs.add(idx.coerceIn(0, tabs.size), t)
         if (select) {
@@ -550,7 +598,7 @@ class MainActivity : Activity() {
 
     private fun ensureSession(t: Tab): GeckoSession {
         t.session?.let { return it }
-        val s = Gecko.newSession(t.desktop || prefs.desktopSites)
+        val s = Gecko.newSession(t.desktop || prefs.desktopSites, t.private)
         attach(t, s)
         t.session = s
         s.open(runtime)
@@ -607,7 +655,7 @@ class MainActivity : Activity() {
     private fun saveTabs() {
         try {
             val a = JSONArray()
-            tabs.forEach { t ->
+            tabs.filter { !it.private }.forEach { t ->
                 a.put(JSONObject().put("u", t.url).put("t", t.title).put("ts", t.lastUsed).put("d", t.desktop)
                     .put("s", t.stateJson ?: JSONObject.NULL).put("a", t === active))
             }
@@ -655,7 +703,8 @@ class MainActivity : Activity() {
             override fun onNewSession(session: GeckoSession, uri: String): GeckoResult<GeckoSession> {
                 val nt = Tab(uri)
                 nt.parentId = t.id
-                val ns = Gecko.newSession(t.desktop || prefs.desktopSites)
+                nt.private = t.private
+                val ns = Gecko.newSession(t.desktop || prefs.desktopSites, t.private)
                 attach(nt, ns)
                 nt.session = ns
                 tabs.add((tabs.indexOf(t) + 1).coerceIn(0, tabs.size), nt)
@@ -687,11 +736,15 @@ class MainActivity : Activity() {
             override fun onPageStop(session: GeckoSession, success: Boolean) {
                 t.progress = 100
                 if (t === active) { refreshBar(); main.postDelayed({ if (t === active && grid == null) capture() }, 900) }
-                if (success && t.url.startsWith("http")) {
+                if (success && t.url.startsWith("http") && !t.private) {
                     history.items.removeAll { it.url == t.url }
                     history.items.add(0, Page(t.url, t.title))
                     historySaveSoon()
                 }
+            }
+            override fun onSecurityChange(session: GeckoSession, securityInfo: GeckoSession.ProgressDelegate.SecurityInformation) {
+                t.secure = securityInfo.isSecure
+                if (t === active) refreshBar()
             }
             override fun onSessionStateChange(session: GeckoSession, sessionState: GeckoSession.SessionState) {
                 t.stateJson = sessionState.toString()
@@ -743,6 +796,7 @@ class MainActivity : Activity() {
         when {
             fullscreen -> t?.session?.exitFullScreen()
             sheet != null -> closeSheet()
+            findBar.visibility == View.VISIBLE -> closeFind()
             grid != null -> closeGrid(active)
             urlField.hasFocus() -> hideKeyboard()
             t?.canGoBack == true -> t.session?.goBack()
@@ -830,7 +884,8 @@ class MainActivity : Activity() {
     private fun pageRow(icon: View?, title: String, sub: String, onClick: () -> Unit, onSwipe: (() -> Unit)?, onX: (() -> Unit)? = null, highlight: Boolean = false): View {
         val r = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(8), dp(6), dp(8))
+            val v = if (Ui.style.compact) 4 else 9
+            setPadding(dp(10), dp(v), dp(6), dp(v))
             isClickable = true
             background = if (highlight) Ui.chip(this@MainActivity, Color.parseColor("#40F0C890"), 16f)
             else android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(Color.parseColor("#33FFF1DC")), null, Ui.chip(this@MainActivity, Color.WHITE, 16f))
@@ -1126,14 +1181,28 @@ class MainActivity : Activity() {
 
             // one-tap actions
             val acts = ArrayList<Triple<String, String, () -> Unit>>()
+            val page = t != null && t.url.isNotBlank()
+            if (page) {
+                acts += Triple("←", "Back") { closeSheet(); if (t!!.canGoBack) t.session?.goBack() else toast("Nothing to go back to"); Unit }
+                acts += Triple("→", "Forward") { closeSheet(); if (t!!.canGoForward) t.session?.goForward() else toast("Nothing ahead"); Unit }
+                acts += Triple("⟳", "Reload") { closeSheet(); t!!.session?.reload(); Unit }
+            }
             acts += Triple("＋", "New tab") { closeSheet(); newTab("", select = true); Unit }
+            acts += Triple("🕶", "Private") { closeSheet(); newTab("", select = true, private = true); toast("Private tab · not saved to history"); Unit }
             acts += Triple("⧉", "Tabs") { showTabs() }
             acts += Triple("★", "Bookmarks") { showBookmarks() }
             acts += Triple("↺", "History") { showHistory() }
-            if (t != null && t.url.isNotBlank()) {
-                acts += Triple("⇪", "Share") { closeSheet(); share(t.url) }
-                acts += Triple("⟳", "Reload") { closeSheet(); t.session?.reload(); Unit }
-                acts += Triple("▭", if (t.desktop) "Mobile" else "Desktop") { closeSheet(); toggleDesktop(t) }
+            if (page) {
+                acts += Triple("⌕", "Find") { closeSheet(); startFind() }
+                acts += Triple("⇪", "Share") { closeSheet(); share(t!!.url) }
+                acts += Triple("⧉", "Copy link") { closeSheet(); copy(t!!.url) }
+                acts += Triple("▭", if (t!!.desktop) "Mobile" else "Desktop") { closeSheet(); toggleDesktop(t) }
+                acts += Triple("⌂", "Home screen") { closeSheet(); addShortcut(t) }
+                acts += Triple("⎙", "Save PDF") { closeSheet(); savePdf(t) }
+            }
+            acts += Triple("⇩", "Downloads") {
+                closeSheet()
+                try { startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Exception) { toast("No downloads app found") }
             }
             val wide = (root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels) >= dp(560)
             val perRow = if (wide) 7 else 4
@@ -1174,13 +1243,24 @@ class MainActivity : Activity() {
             section(list, "AUTO-PARK UNUSED TABS")
             list.addView(chips(listOf("3" to "3 days", "7" to "7 days", "14" to "14 days", "30" to "30 days", "0" to "Never"),
                 prefs.autoParkDays.toString()) { prefs.autoParkDays = it.toInt(); showMenu(false) })
+            section(list, "TEXT SIZE")
+            list.addView(chips(listOf("85" to "Small", "100" to "Normal", "115" to "Large", "130" to "Larger", "150" to "Huge"), prefs.textSize.toString()) {
+                prefs.textSize = it.toInt(); runtime.settings.fontSizeFactor = it.toInt() / 100f; showMenu(false)
+            })
+            section(list, "SEARCH SUGGESTIONS")
+            list.addView(chips(listOf("on" to "On", "off" to "Off"), if (prefs.suggestions) "on" else "off") { prefs.suggestions = it == "on"; showMenu(false) })
             section(list, "THEME")
             list.addView(themePicker())
 
             section(list, "MORE")
-            list.addView(chips(listOf("import" to "⇩ Import", "clear" to "⌫ Clear site data", "update" to "⬆ Updates · b${Updater.installedBuild(this)}"), "") {
+            list.addView(chips(listOf("default" to "★ Make default browser", "import" to "⇩ Import", "clear" to "⌫ Clear site data", "update" to "⬆ Updates · b${Updater.installedBuild(this)}"), "") {
                 when (it) {
                     "import" -> { closeSheet(); pickImport() }
+                    "default" -> try {
+                        val rm = getSystemService(android.app.role.RoleManager::class.java)
+                        if (rm.isRoleHeld(android.app.role.RoleManager.ROLE_BROWSER)) toast("Connectable is already your default browser")
+                        else startActivityForResult(rm.createRequestRoleIntent(android.app.role.RoleManager.ROLE_BROWSER), 14)
+                    } catch (_: Exception) { startActivity(Intent(android.provider.Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)) }
                     "clear" -> AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Clear cookies and site data?")
                         .setMessage("You'll be signed out of websites. Bookmarks, history and tabs stay.")
                         .setPositiveButton("Clear") { _, _ -> runtime.storageController.clearData(StorageController.ClearFlags.ALL); toast("Cleared") }
@@ -1207,31 +1287,22 @@ class MainActivity : Activity() {
     }
 
     private fun themePicker(): View {
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(8), dp(4), dp(8), dp(8)) }
-        Themes.all.forEach { th ->
-            val sel = th.id == Ui.theme.id
-            val cell = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
-                layoutParams = LinearLayout.LayoutParams(dp(78), WRAP_CONTENT)
-                isClickable = true
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(8), dp(4), dp(8), dp(8)) }
+        row.addView(Ui.text(this, "🎨 Theme studio", 14f, bold = true).apply {
+            background = Ui.selectedChip(this@MainActivity); setPadding(dp(16), dp(12), dp(16), dp(12))
+            layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(10) }
+            setOnClickListener { stTheme = null; stStyle = null; showStudio() }
+            Ui.squish(this)
+        })
+        val quick = (listOf(Ui.theme) + Themes.custom + Themes.builtIn).distinctBy { it.id }.take(14)
+        quick.forEach { th ->
+            row.addView(swatch(th, 40, th.id == Ui.theme.id).apply {
+                (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
                 setOnClickListener {
                     prefs.themeId = th.id; Ui.theme = th
                     skin(); refreshBar(); refreshTabPill(); refreshHome(); showMenu(false)
                 }
-            }
-            cell.addView(View(this).apply {
-                background = android.graphics.drawable.GradientDrawable(android.graphics.drawable.GradientDrawable.Orientation.TL_BR,
-                    intArrayOf(th.glassA or (0xFF shl 24), th.glassB or (0xFF shl 24), th.accent)).apply {
-                    shape = android.graphics.drawable.GradientDrawable.OVAL
-                    setStroke(dp(if (sel) 3 else 1), if (sel) th.accent else Color.parseColor("#66FFFFFF"))
-                }
-                layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
             })
-            cell.addView(Ui.text(this, th.name, 11f, bold = sel, color = if (sel) th.accent else Ui.SOFT).apply {
-                gravity = Gravity.CENTER; maxLines = 2; setPadding(0, dp(4), 0, 0)
-            })
-            Ui.squish(cell)
-            row.addView(cell)
         }
         return android.widget.HorizontalScrollView(this).apply { addView(row); isHorizontalScrollBarEnabled = false }
     }
@@ -1244,13 +1315,313 @@ class MainActivity : Activity() {
         suggestScroll.background = Ui.glass(this, 24f, 0xF8)
         barFull.background = Ui.glass(this, 27f, 0xF4)
         barMini.background = Ui.glass(this, 15f, 0xF2)
+        findBar.background = Ui.glass(this, 27f, 0xF4)
+        findField.typeface = Ui.typeface(false)
         progress.setBackgroundColor(Ui.ACCENT)
         engineChip.background = Ui.chip(this, radiusDp = 18f)
+        urlField.typeface = Ui.typeface(false)
+        engineChip.typeface = Ui.typeface(true)
+        barMini.typeface = Ui.typeface(true)
+        home.setBackgroundColor(Ui.theme.bg)
+    }
+
+    // ============================================================ theme studio (ported from Eggiku)
+
+    private var stTheme: Theme? = null
+    private var stStyle: Style? = null
+    private var stTab = "themes"
+    private var stMood = "all"
+    private var stImport = ""
+
+    private fun <T> withStaged(block: () -> T): T {
+        val (ot, os) = Ui.theme to Ui.style
+        Ui.theme = stTheme ?: ot; Ui.style = stStyle ?: os
+        try { return block() } finally { Ui.theme = ot; Ui.style = os }
+    }
+
+    private fun showStudio(animate: Boolean = true) {
+        if (stTheme == null) stTheme = Ui.theme
+        if (stStyle == null) stStyle = Ui.style
+        val th = stTheme!!
+        val st = stStyle!!
+        val changed = th.id != Ui.theme.id || st != Ui.style || (th.custom && Themes.custom.none { it == th })
+        showSheet("Theme studio", (if (changed) "Apply" else "Done") to { if (changed) applyStaged() else { closeSheet(); stTheme = null; stStyle = null } }, animate) { list ->
+            list.addView(withStaged { studioPreview(th) })
+            list.addView(chips(listOf("themes" to "Themes", "colors" to "Colors", "style" to "Style", "share" to "Share"), stTab) {
+                stTab = it; showStudio(false)
+            })
+            when (stTab) {
+                "themes" -> studioThemes(list)
+                "colors" -> studioColors(list, th)
+                "style" -> studioStyle(list, st)
+                "share" -> studioShare(list, th)
+            }
+            if (changed) list.addView(Ui.text(this, "Changes show in the preview first · tap Apply to use them", 12f, color = Ui.SOFT).apply {
+                gravity = Gravity.CENTER; setPadding(dp(12), dp(10), dp(12), dp(4))
+            })
+        }
+    }
+
+    private fun applyStaged() {
+        val th = stTheme ?: return
+        if (th.custom && Themes.custom.none { it.id == th.id }) saveCustom(th)
+        prefs.themeId = th.id; Ui.theme = Themes.byId(th.id)
+        stStyle?.let { prefs.style = it; Ui.style = it }
+        stTheme = null; stStyle = null
+        skin(); refreshBar(); refreshTabPill(); refreshHome()
+        toast("Theme applied")
+        showStudio(false)
+    }
+
+    private fun saveCustom(t: Theme) {
+        val list = Themes.custom.filter { it.id != t.id } + t
+        Themes.custom = list; prefs.customThemes = list
+    }
+
+    /** Mini mock of the browser in the staged theme and style. */
+    private fun studioPreview(th: Theme): View {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = android.graphics.drawable.GradientDrawable().apply { cornerRadius = dp(22).toFloat(); setColor(th.bg) }
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(8), 0, dp(8), dp(10)) }
+        }
+        box.addView(Ui.text(this, th.name, 17f, bold = true))
+        box.addView(Ui.text(this, "BOOKMARKS", 11f, bold = true, color = th.label).apply { letterSpacing = 0.25f; setPadding(0, dp(10), 0, dp(6)) })
+        val tiles = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; background = Ui.glass(this@MainActivity, 18f); setPadding(dp(10), dp(10), dp(10), dp(10)) }
+        listOf("news.site", "mail.site", "video.site").forEach { u ->
+            tiles.addView(Ui.siteBubble(this, "https://$u", 34).apply { (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(10) })
+        }
+        tiles.addView(Ui.text(this, "Open ›", 13f, bold = true).apply {
+            background = Ui.selectedChip(this@MainActivity); setPadding(dp(12), dp(6), dp(12), dp(6))
+        })
+        box.addView(tiles)
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            background = Ui.glass(this@MainActivity, 24f, 0xF4); setPadding(dp(8), dp(6), dp(8), dp(6))
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(12) }
+        }
+        bar.addView(Ui.text(this, "G", 13f, bold = true).apply { gravity = Gravity.CENTER; background = Ui.chip(this@MainActivity); layoutParams = LinearLayout.LayoutParams(dp(30), dp(30)) })
+        bar.addView(Ui.text(this, "example.com", 14f).apply { gravity = Gravity.CENTER; layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f) })
+        bar.addView(Ui.text(this, "★", 16f, color = th.accent).apply { setPadding(dp(6), 0, dp(10), 0) })
+        bar.addView(Ui.text(this, "⋯", 16f, bold = true))
+        box.addView(bar)
+        return box
+    }
+
+    private fun swatch(th: Theme, size: Int, selected: Boolean) = View(this).apply {
+        background = android.graphics.drawable.GradientDrawable(android.graphics.drawable.GradientDrawable.Orientation.TL_BR,
+            intArrayOf(th.bg, th.glassB, th.accent)).apply {
+            shape = android.graphics.drawable.GradientDrawable.OVAL
+            setStroke(dp(if (selected) 3 else 1), if (selected) th.accent else Color.parseColor("#66FFFFFF"))
+        }
+        layoutParams = LinearLayout.LayoutParams(dp(size), dp(size))
+    }
+
+    private fun studioThemes(list: LinearLayout) {
+        val moods = listOf("all" to "All", "new" to "New", "cozy" to "Cozy", "bold" to "Bold", "calm" to "Calm", "eggiku" to "Eggiku") +
+            (if (Themes.custom.isNotEmpty()) listOf("mine" to "Mine") else emptyList())
+        list.addView(chips(moods, stMood) { stMood = it; showStudio(false) })
+        val shown = Themes.all.filter { stMood == "all" || it.moods.contains(stMood) }
+        val wide = (root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels) >= dp(560)
+        val perRow = if (wide) 6 else 4
+        shown.chunked(perRow).forEach { chunk ->
+            val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(4), dp(4), dp(4), dp(4)) }
+            chunk.forEach { th ->
+                val sel = th.id == stTheme?.id
+                val cell = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; isClickable = true
+                    layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+                    setOnClickListener { stTheme = th; showStudio(false) }
+                    if (th.custom) setOnLongClickListener {
+                        AlertDialog.Builder(this@MainActivity, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Delete “${th.name}”?")
+                            .setPositiveButton("Delete") { _, _ ->
+                                Themes.custom = Themes.custom.filter { it.id != th.id }; prefs.customThemes = Themes.custom
+                                if (prefs.themeId == th.id) { prefs.themeId = "garden"; Ui.theme = Themes.builtIn[0]; skin() }
+                                stTheme = Ui.theme; showStudio(false)
+                            }.setNegativeButton("Cancel", null).show(); true
+                    }
+                }
+                cell.addView(swatch(th, 44, sel))
+                cell.addView(Ui.text(this, th.name, 11f, bold = sel, color = if (sel) th.accent else Ui.SOFT).apply {
+                    gravity = Gravity.CENTER; maxLines = 2; setPadding(dp(2), dp(4), dp(2), dp(4))
+                })
+                Ui.squish(cell)
+                r.addView(cell)
+            }
+            repeat(perRow - chunk.size) { r.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f)) }
+            list.addView(r)
+        }
+        if (stMood == "mine" || Themes.custom.isEmpty()) list.addView(Ui.text(this, "Make your own in Colors, or paste a code (from Eggiku too) in Share. Long-press your own themes to delete them.", 12f, color = Ui.SOFT).apply { setPadding(dp(12), dp(6), dp(12), 0) })
+    }
+
+    private fun studioColors(list: LinearLayout, th: Theme) {
+        // editing a built-in theme starts a copy you can keep
+        val draft = if (th.custom) th else Theme.fromRoles("custom_" + System.currentTimeMillis(), "My ${th.name}", th.bg, th.glassA, th.accent, th.label)
+        val name = EditText(this).apply {
+            setText(draft.name); typeface = Ui.typeface(true); textSize = 16f; setTextColor(Color.WHITE); isSingleLine = true
+            setHintTextColor(Ui.SOFT); hint = "Theme name"
+        }
+        list.addView(name, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(10), 0, dp(10), dp(4)) })
+        fun current() = (stTheme?.takeIf { it.custom } ?: draft).let { it.copy(name = name.text.toString().ifBlank { "My theme" }) }
+        val roles = listOf(
+            Triple("Background", "Behind everything", th.bg),
+            Triple("Glass", "The bubbles and panels", th.glassA),
+            Triple("Accent", "Highlights, stars, progress", th.accent),
+            Triple("Labels", "Small section titles", th.label),
+        )
+        roles.forEachIndexed { i, (label, sub, color) ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; isClickable = true
+                setPadding(dp(12), dp(10), dp(12), dp(10)); background = Ui.chip(this@MainActivity, Color.parseColor("#14FFFFFF"))
+                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(8), dp(4), dp(8), dp(4)) }
+            }
+            row.addView(View(this).apply {
+                background = android.graphics.drawable.GradientDrawable().apply { shape = android.graphics.drawable.GradientDrawable.OVAL; setColor(color); setStroke(dp(1), Color.parseColor("#80FFFFFF")) }
+                layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(12) }
+            })
+            val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f) }
+            col.addView(Ui.text(this, label, 15f, bold = true))
+            col.addView(Ui.text(this, sub, 12f, color = Ui.SOFT))
+            row.addView(col)
+            row.addView(Ui.text(this, String.format("#%06X", color and 0xFFFFFF), 13f, color = Ui.SOFT))
+            row.setOnClickListener {
+                pickColor(color) { picked ->
+                    val c = current()
+                    val r = listOf(c.bg, c.glassA, c.accent, c.label).toMutableList(); r[i] = picked
+                    stTheme = Theme.fromRoles(c.id, c.name, r[0], r[1], r[2], r[3]); showStudio(false)
+                }
+            }
+            list.addView(row)
+        }
+        list.addView(chips(listOf("save" to "💾 Save as my theme", "reset" to "↺ Start over"), "") {
+            if (it == "save") { val c = current(); val t = Theme.fromRoles(c.id, c.name, c.bg, c.glassA, c.accent, c.label); saveCustom(t); stTheme = t; toast("Saved to Mine"); showStudio(false) }
+            else { stTheme = Ui.theme; showStudio(false) }
+        })
+    }
+
+    /** Hue / saturation / brightness picker with a hex field and quick swatches. */
+    private fun pickColor(start: Int, onPick: (Int) -> Unit) {
+        val hsv = FloatArray(3); Color.colorToHSV(start, hsv)
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(12), dp(20), 0) }
+        val preview = View(this)
+        val hex = EditText(this).apply { typeface = Ui.typeface(false); setTextColor(Color.WHITE); isSingleLine = true }
+        var updating = false
+        fun color() = Color.HSVToColor(hsv)
+        fun refresh(fromHex: Boolean = false) {
+            preview.background = Ui.chip(this, color(), 14f)
+            if (!fromHex) { updating = true; hex.setText(String.format("#%06X", color() and 0xFFFFFF)); updating = false }
+        }
+        box.addView(preview, LinearLayout.LayoutParams(MATCH_PARENT, dp(56)))
+        val bars = ArrayList<android.widget.SeekBar>()
+        listOf(Triple("Hue", 360, 0), Triple("Color", 100, 1), Triple("Brightness", 100, 2)).forEach { (label, max, idx) ->
+            box.addView(Ui.text(this, label, 12f, color = Ui.SOFT).apply { setPadding(0, dp(10), 0, 0) })
+            val sb = android.widget.SeekBar(this).apply {
+                this.max = max
+                progress = if (idx == 0) hsv[0].toInt() else (hsv[idx] * 100).toInt()
+                setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(s: android.widget.SeekBar?, p: Int, user: Boolean) {
+                        if (!user) return
+                        hsv[idx] = if (idx == 0) p.toFloat() else p / 100f; refresh()
+                    }
+                    override fun onStartTrackingTouch(s: android.widget.SeekBar?) {}
+                    override fun onStopTrackingTouch(s: android.widget.SeekBar?) {}
+                })
+            }
+            bars += sb; box.addView(sb)
+        }
+        box.addView(hex)
+        hex.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                if (updating) return
+                val v = s.toString().trim().removePrefix("#")
+                if (v.length == 6) try {
+                    Color.colorToHSV(Color.parseColor("#$v"), hsv)
+                    bars[0].progress = hsv[0].toInt(); bars[1].progress = (hsv[1] * 100).toInt(); bars[2].progress = (hsv[2] * 100).toInt()
+                    refresh(fromHex = true)
+                } catch (_: Exception) { }
+            }
+        })
+        val quick = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(8), 0, dp(8)) }
+        Themes.builtIn.map { it.accent }.distinct().take(24).forEach { qc ->
+            quick.addView(View(this).apply {
+                background = android.graphics.drawable.GradientDrawable().apply { shape = android.graphics.drawable.GradientDrawable.OVAL; setColor(qc) }
+                layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(8) }
+                setOnClickListener {
+                    Color.colorToHSV(qc, hsv)
+                    bars[0].progress = hsv[0].toInt(); bars[1].progress = (hsv[1] * 100).toInt(); bars[2].progress = (hsv[2] * 100).toInt(); refresh()
+                }
+            })
+        }
+        box.addView(android.widget.HorizontalScrollView(this).apply { addView(quick); isHorizontalScrollBarEnabled = false })
+        refresh()
+        val d = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Pick a color").setView(box)
+            .setPositiveButton("Use") { _, _ -> onPick(color()) }.setNegativeButton("Cancel", null).create()
+        d.window?.setBackgroundDrawable(Ui.glass(this, 26f, 0xFA))
+        d.show()
+    }
+
+    private fun studioStyle(list: LinearLayout, st: Style) {
+        section(list, "CORNERS")
+        list.addView(chips(listOf("sharp" to "▢ Sharp", "soft" to "▢ Soft", "bubbly" to "◯ Bubbly"), st.corners) { stStyle = st.copy(corners = it); showStudio(false) })
+        section(list, "GLASS LOOK")
+        list.addView(chips(listOf("on" to "Glass", "off" to "Solid"), if (st.glass) "on" else "off") { stStyle = st.copy(glass = it == "on"); showStudio(false) })
+        if (st.glass) {
+            val lbl = Ui.text(this, "Strength · ${st.glassStrength}%", 13f, color = Ui.SOFT).apply { setPadding(dp(14), dp(4), 0, 0) }
+            list.addView(lbl)
+            list.addView(android.widget.SeekBar(this).apply {
+                max = 20; progress = st.glassStrength / 5
+                setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(s: android.widget.SeekBar?, p: Int, user: Boolean) { lbl.text = "Strength · ${p * 5}%" }
+                    override fun onStartTrackingTouch(s: android.widget.SeekBar?) {}
+                    override fun onStopTrackingTouch(s: android.widget.SeekBar?) { stStyle = (stStyle ?: st).copy(glassStrength = (s?.progress ?: 10) * 5); showStudio(false) }
+                })
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(8), 0, dp(8), 0) })
+            val ends = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(16), 0, dp(16), 0) }
+            ends.addView(Ui.text(this, "Solid", 11f, color = Ui.SOFT).apply { layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f) })
+            ends.addView(Ui.text(this, "Clear", 11f, color = Ui.SOFT))
+            list.addView(ends)
+        }
+        section(list, "TEXT")
+        list.addView(chips(listOf("mono" to "Mono", "sans" to "Sans", "serif" to "Serif", "rounded" to "Rounded"), st.font) { stStyle = st.copy(font = it); showStudio(false) })
+        section(list, "LISTS")
+        list.addView(chips(listOf("roomy" to "Roomy", "compact" to "Compact"), if (st.compact) "compact" else "roomy") { stStyle = st.copy(compact = it == "compact"); showStudio(false) })
+    }
+
+    private fun studioShare(list: LinearLayout, th: Theme) {
+        val code = ThemeCodec.encode(th)
+        section(list, "THIS THEME'S CODE")
+        list.addView(Ui.text(this, code, 12f, color = Ui.SOFT).apply {
+            setTextIsSelectable(true); background = Ui.chip(this@MainActivity, Color.parseColor("#14FFFFFF")); setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(8), 0, dp(8), dp(6)) }
+        })
+        list.addView(chips(listOf("copy" to "Copy code", "share" to "Share"), "") {
+            if (it == "copy") copy(code) else share("${th.name} — a Connectable/Eggiku theme: $code")
+        })
+        list.addView(Ui.text(this, "Codes work in both Connectable and Eggiku.", 12f, color = Ui.SOFT).apply { setPadding(dp(14), dp(2), dp(14), 0) })
+        section(list, "USE A CODE")
+        val field = EditText(this).apply {
+            hint = "Paste an EGK1- code"; setText(stImport); typeface = Ui.typeface(false); setTextColor(Color.WHITE); setHintTextColor(Ui.SOFT)
+        }
+        list.addView(field, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(10), 0, dp(10), 0) })
+        list.addView(chips(listOf("paste" to "Paste", "preview" to "Preview it"), "") {
+            if (it == "paste") {
+                val clip = getSystemService(ClipboardManager::class.java).primaryClip?.getItemAt(0)?.coerceToText(this)?.toString() ?: ""
+                field.setText(clip)
+            }
+            stImport = field.text.toString()
+            val t = ThemeCodec.decode(stImport)
+            if (t == null) { if (it == "preview" || stImport.isNotBlank()) toast("That isn't a theme code") }
+            else { stTheme = t; stImport = ""; toast("Previewing “${t.name}” · Apply to keep it"); showStudio(false) }
+        })
     }
 
     // ============================================================ home screen
 
     private fun showHome(on: Boolean) {
+        gecko.visibility = if (on) View.INVISIBLE else View.VISIBLE
         if (on) {
             refreshHome()
             if (home.visibility != View.VISIBLE) {
@@ -1330,6 +1701,77 @@ class MainActivity : Activity() {
             add(Ui.text(this, "Tip: ⋯ › Import brings in your Edge or Chrome bookmarks. Swipe up on the bar for your tabs.", 13f, color = Ui.SOFT)
                 .apply { gravity = Gravity.CENTER; setPadding(dp(12), 0, dp(12), 0) }, dp(28))
         }
+    }
+
+    // ---- find in page
+    private fun startFind() {
+        val t = active ?: return
+        if (t.session == null) return
+        setMinimized(false)
+        barFull.visibility = View.GONE; barMini.visibility = View.GONE; findBar.visibility = View.VISIBLE
+        findField.setText(""); findCount.text = ""
+        findField.requestFocus()
+        getSystemService(InputMethodManager::class.java).showSoftInput(findField, InputMethodManager.SHOW_IMPLICIT)
+    }
+
+    private fun findQuery(q: String) {
+        val f = active?.session?.finder ?: return
+        if (q.isBlank()) { f.clear(); findCount.text = ""; return }
+        f.find(q, 0).accept({ r -> main.post { findCount.text = if (r == null || r.total == 0) "0/0" else "${r.current}/${r.total}" } }, { })
+    }
+
+    private fun findNext(back: Boolean) {
+        val f = active?.session?.finder ?: return
+        if (findField.text.isBlank()) return
+        f.find(null, if (back) GeckoSession.FINDER_FIND_BACKWARDS else 0).accept({ r ->
+            main.post { findCount.text = if (r == null || r.total == 0) "0/0" else "${r.current}/${r.total}" }
+        }, { })
+    }
+
+    private fun closeFind() {
+        active?.session?.finder?.clear()
+        getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(findField.windowToken, 0)
+        findBar.visibility = View.GONE; barFull.visibility = View.VISIBLE; minimized = false
+    }
+
+    // ---- add to home screen
+    private fun addShortcut(t: Tab) {
+        try {
+            val sm = getSystemService(android.content.pm.ShortcutManager::class.java)
+            if (!sm.isRequestPinShortcutSupported) { toast("Your launcher doesn't allow adding shortcuts"); return }
+            val size = dp(96)
+            val bmp = android.graphics.Bitmap.createBitmap(size, size, android.graphics.Bitmap.Config.ARGB_8888)
+            val v = Ui.siteBubble(this, t.url, 96)
+            v.measure(View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.EXACTLY))
+            v.layout(0, 0, size, size); v.draw(android.graphics.Canvas(bmp))
+            val info = android.content.pm.ShortcutInfo.Builder(this, "site_" + t.url.hashCode())
+                .setShortLabel(t.title.ifBlank { host(t.url) }.take(24))
+                .setIcon(android.graphics.drawable.Icon.createWithBitmap(bmp))
+                .setIntent(Intent(Intent.ACTION_VIEW, Uri.parse(t.url)).setClass(this, MainActivity::class.java))
+                .build()
+            sm.requestPinShortcut(info, null)
+        } catch (e: Exception) { toast("Couldn't add a shortcut") }
+    }
+
+    // ---- save as PDF
+    private fun savePdf(t: Tab) {
+        val s = t.session ?: return
+        toast("Saving PDF…")
+        s.saveAsPdf().accept({ input ->
+            if (input == null) { main.post { toast("Couldn't save this page") }; return@accept }
+            Thread {
+                try {
+                    val name = (t.title.ifBlank { host(t.url) }).replace(Regex("""[\\/:*?"<>|]"""), " ").take(60).trim() + ".pdf"
+                    val values = android.content.ContentValues().apply {
+                        put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name)
+                        put(android.provider.MediaStore.Downloads.MIME_TYPE, "application/pdf")
+                    }
+                    val uri = contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: throw Exception()
+                    contentResolver.openOutputStream(uri)?.use { out -> input.use { it.copyTo(out) } }
+                    main.post { toast("Saved $name to Downloads") }
+                } catch (_: Exception) { main.post { toast("Couldn't save this page") } }
+            }.start()
+        }, { main.post { toast("Couldn't save this page") } })
     }
 
     private fun toggleDesktop(t: Tab) {
