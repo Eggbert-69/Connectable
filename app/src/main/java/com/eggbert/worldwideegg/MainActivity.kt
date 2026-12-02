@@ -2147,6 +2147,111 @@ class MainActivity : Activity() {
         d.show()
     }
 
+    // ---- find in page
+    private fun startFind() {
+        val t = active ?: return
+        if (t.session == null) return
+        setMinimized(false)
+        barFull.visibility = View.GONE; barMini.visibility = View.GONE; findBar.visibility = View.VISIBLE
+        findField.setText(""); findCount.text = ""
+        findField.requestFocus()
+        getSystemService(InputMethodManager::class.java).showSoftInput(findField, InputMethodManager.SHOW_IMPLICIT)
+    }
+
+    private fun findQuery(q: String) {
+        val f = active?.session?.finder ?: return
+        if (q.isBlank()) { f.clear(); findCount.text = ""; return }
+        f.find(q, 0).accept({ r -> main.post { findCount.text = if (r == null || r.total == 0) "0/0" else "${r.current}/${r.total}" } }, { })
+    }
+
+    private fun findNext(back: Boolean) {
+        val f = active?.session?.finder ?: return
+        if (findField.text.isBlank()) return
+        f.find(null, if (back) GeckoSession.FINDER_FIND_BACKWARDS else 0).accept({ r ->
+            main.post { findCount.text = if (r == null || r.total == 0) "0/0" else "${r.current}/${r.total}" }
+        }, { })
+    }
+
+    private fun closeFind() {
+        active?.session?.finder?.clear()
+        getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(findField.windowToken, 0)
+        findBar.visibility = View.GONE; barFull.visibility = View.VISIBLE; minimized = false
+    }
+
+    // ---- add to home screen
+    private fun addShortcut(t: Tab) {
+        try {
+            val sm = getSystemService(android.content.pm.ShortcutManager::class.java)
+            if (!sm.isRequestPinShortcutSupported) { toast("Your launcher doesn't allow adding shortcuts"); return }
+            val size = dp(96)
+            val bmp = android.graphics.Bitmap.createBitmap(size, size, android.graphics.Bitmap.Config.ARGB_8888)
+            val v = Ui.siteBubble(this, t.url, 96)
+            v.measure(View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.EXACTLY))
+            v.layout(0, 0, size, size); v.draw(android.graphics.Canvas(bmp))
+            val info = android.content.pm.ShortcutInfo.Builder(this, "site_" + t.url.hashCode())
+                .setShortLabel(t.title.ifBlank { host(t.url) }.take(24))
+                .setIcon(android.graphics.drawable.Icon.createWithBitmap(bmp))
+                .setIntent(Intent(Intent.ACTION_VIEW, Uri.parse(t.url)).setClass(this, MainActivity::class.java))
+                .build()
+            sm.requestPinShortcut(info, null)
+        } catch (e: Exception) { toast("Couldn't add a shortcut") }
+    }
+
+    // ---- save as PDF
+    private fun savePdf(t: Tab) {
+        val s = t.session ?: return
+        toast("Saving PDF…")
+        s.saveAsPdf().accept({ input ->
+            if (input == null) { main.post { toast("Couldn't save this page") }; return@accept }
+            Thread {
+                try {
+                    val name = (t.title.ifBlank { host(t.url) }).replace(Regex("""[\\/:*?"<>|]"""), " ").take(60).trim() + ".pdf"
+                    val values = android.content.ContentValues().apply {
+                        put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name)
+                        put(android.provider.MediaStore.Downloads.MIME_TYPE, "application/pdf")
+                    }
+                    val uri = contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: throw Exception()
+                    contentResolver.openOutputStream(uri)?.use { out -> input.use { it.copyTo(out) } }
+                    main.post { toast("Saved $name to Downloads") }
+                } catch (_: Exception) { main.post { toast("Couldn't save this page") } }
+            }.start()
+        }, { main.post { toast("Couldn't save this page") } })
+    }
+
+    private fun toggleDesktop(t: Tab) {
+        t.desktop = !t.desktop
+        t.session?.let { s -> if (gecko.session === s) gecko.releaseSession(); s.close() }
+        t.session = null; t.stateJson = null
+        select(t)
+    }
+
+    private fun showContextMenu(t: Tab, el: GeckoSession.ContentDelegate.ContextElement) {
+        val link = el.linkUri
+        val src = el.srcUri
+        val items = ArrayList<Pair<String, () -> Unit>>()
+        if (link != null) {
+            items += "Open in new tab" to { newTab(link, select = true); Unit }
+            items += "Open in background" to { newTab(link, select = false); toast("Opened in background") }
+            items += "Copy link" to { copy(link) }
+            items += "Share link" to { share(link) }
+            items += "Bookmark link" to { bookmarks.addFront(Page(link, el.linkText ?: el.title ?: "")); toast("Bookmarked") }
+        }
+        if (src != null && el.type == GeckoSession.ContentDelegate.ContextElement.TYPE_IMAGE) {
+            items += "Open image in new tab" to { newTab(src, select = true); Unit }
+            items += "Download image" to { Downloads.url(this, src) }
+            items += "Copy image link" to { copy(src) }
+        }
+        if (items.isEmpty()) return
+        val title = link ?: src ?: ""
+        val d = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(title.take(120))
+            .setItems(items.map { it.first }.toTypedArray()) { _, i -> items[i].second() }
+            .create()
+        d.window?.setBackgroundDrawable(Ui.glass(this, 26f, 0xF2))
+        d.show()
+    }
+
+
     // ============================================================ import / updates / helpers
 
     private fun pickImport() {
