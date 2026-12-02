@@ -96,8 +96,35 @@ class MainActivity : Activity() {
 
     // ============================================================ lifecycle
 
+    private var started = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val crash = App.crashFile(this)
+        if (crash.exists()) { showCrash(crash.readText()); return }
+        try { start() } catch (e: Throwable) { App.record(this, e); showCrash(App.crashFile(this).readText()) }
+    }
+
+    /** Plain screen that shows the last crash so it can be sent to Claude. */
+    private fun showCrash(text: String) {
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(24), dp(56), dp(24), dp(24)) }
+        col.addView(Ui.text(this, "Worldwide Egg crashed", 22f, bold = true))
+        col.addView(Ui.text(this, "Copy this and send it to Claude.", 14f, color = Ui.SOFT).apply { setPadding(0, dp(6), 0, dp(16)) })
+        fun btn(label: String, act: () -> Unit) = col.addView(Ui.text(this, label, 15f, bold = true).apply {
+            gravity = Gravity.CENTER; background = Ui.glass(this@MainActivity, 22f); setPadding(0, dp(14), 0, dp(14))
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(10) }
+            setOnClickListener { act() }
+        })
+        btn("Copy error") {
+            getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("crash", text))
+            Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
+        }
+        btn("Try again") { App.crashFile(this).delete(); recreate() }
+        col.addView(Ui.text(this, text, 11f, color = Ui.SOFT).apply { setTextIsSelectable(true); setPadding(0, dp(12), 0, 0) })
+        setContentView(ScrollView(this).apply { setBackgroundColor(Color.parseColor("#141210")); addView(col) })
+    }
+
+    private fun start() {
         prefs = Prefs(this)
         bookmarks = PageList(this, "bookmarks", 5000)
         history = PageList(this, "history", 20000)
@@ -113,15 +140,17 @@ class MainActivity : Activity() {
         main.postDelayed({ Gecko.syncAdBlock(this) }, 1500)
 
         onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT) { handleBack() }
+        started = true
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handleIntent(intent)
+        if (started) handleIntent(intent)
     }
 
     override fun onResume() {
         super.onResume()
+        if (!started) return
         autoPark()
         refreshTabPill()
         Thread {
@@ -132,7 +161,7 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
-        saveTabs()
+        if (started) saveTabs()
     }
 
     override fun onDestroy() {
@@ -142,7 +171,7 @@ class MainActivity : Activity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        main.post { sizeBar() }
+        if (started) main.post { sizeBar() }
     }
 
     @Deprecated("Deprecated in Java")
