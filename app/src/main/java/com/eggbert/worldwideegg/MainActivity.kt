@@ -513,7 +513,7 @@ class MainActivity : Activity() {
         val state = t.stateJson
         var restored = false
         if (state != null) {
-            try { s.restoreState(GeckoSession.SessionState.fromString(state)); restored = true } catch (_: Throwable) { }
+            try { GeckoSession.SessionState.fromString(state)?.let { s.restoreState(it); restored = true } } catch (_: Throwable) { }
         }
         if (!restored && t.url.isNotBlank()) s.loadUri(t.url)
         if (t === active) attachWhenOpen(s, 0)

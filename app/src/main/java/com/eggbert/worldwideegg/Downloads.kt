@@ -23,7 +23,7 @@ object Downloads {
         val disp = headers.entries.firstOrNull { it.key.equals("content-disposition", true) }?.value
         val type = headers.entries.firstOrNull { it.key.equals("content-type", true) }?.value?.substringBefore(';')?.trim()
         val name = URLUtil.guessFileName(r.uri, disp, type).ifBlank { "download" }
-        val body = r.body ?: return toast(c, "Couldn't download $name")
+        val body = r.body ?: run { toast(c, "Couldn't download $name"); return }
         toast(c, "Downloading $name…")
         Thread {
             try {
