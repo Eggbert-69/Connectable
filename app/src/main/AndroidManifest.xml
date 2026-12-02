@@ -13,7 +13,7 @@
 
     <application
         android:name=".App"
-        android:label="Worldwide Egg"
+        android:label="Connectable"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
         android:theme="@style/AppTheme"

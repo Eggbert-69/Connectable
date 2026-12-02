@@ -1,4 +1,4 @@
-name: Build Worldwide Egg
+name: Build Connectable
 on:
   push:
     branches: [main]
@@ -24,10 +24,10 @@ jobs:
           JAR=$(grep GECKOJAR /tmp/gecko.txt | head -1 | cut -d' ' -f2)
           for c in $(cat .github/api-dump); do javap -cp "$JAR" "$c" || true; done
       - run: gradle :app:assembleRelease
-      - run: cp app/build/outputs/apk/release/app-release.apk WorldwideEgg.apk
+      - run: cp app/build/outputs/apk/release/app-release.apk Connectable.apk
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.1-build${{ github.run_number }}
-          name: Worldwide Egg 0.1 (build ${{ github.run_number }})
-          files: WorldwideEgg.apk
+          tag_name: v0.2-build${{ github.run_number }}
+          name: Connectable 0.2 (build ${{ github.run_number }})
+          files: Connectable.apk
           make_latest: true

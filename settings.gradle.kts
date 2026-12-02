@@ -7,5 +7,5 @@ dependencyResolutionManagement {
         maven("https://maven.mozilla.org/maven2/")
     }
 }
-rootProject.name = "WorldwideEgg"
+rootProject.name = "Connectable"
 include(":app")

@@ -27,7 +27,7 @@ object Updater {
                 val conn = URL(API).openConnection() as HttpURLConnection
                 conn.connectTimeout = 10000; conn.readTimeout = 10000
                 conn.setRequestProperty("Accept", "application/vnd.github+json")
-                conn.setRequestProperty("User-Agent", "WorldwideEgg")
+                conn.setRequestProperty("User-Agent", "Connectable")
                 if (conn.responseCode == 200) {
                     val o = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
                     val tag = o.optString("tag_name")
@@ -61,11 +61,11 @@ object Updater {
         Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + c.packageName))
 
     fun download(c: Context, r: Release): Long {
-        File(c.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "WorldwideEgg-update.apk").delete()
+        File(c.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "Connectable-update.apk").delete()
         val req = DownloadManager.Request(Uri.parse(r.apkUrl))
-            .setTitle("Worldwide Egg update").setDescription(r.name)
+            .setTitle("Connectable update").setDescription(r.name)
             .setMimeType("application/vnd.android.package-archive")
-            .setDestinationInExternalFilesDir(c, Environment.DIRECTORY_DOWNLOADS, "WorldwideEgg-update.apk")
+            .setDestinationInExternalFilesDir(c, Environment.DIRECTORY_DOWNLOADS, "Connectable-update.apk")
             .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE)
         return c.getSystemService(DownloadManager::class.java).enqueue(req)
     }

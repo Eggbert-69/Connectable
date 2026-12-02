@@ -89,6 +89,9 @@ class MainActivity : Activity() {
     private var fullscreen = false
     private var statusInset = 0
     private var bottomInset = 0
+    private var navInset = 0
+    private lateinit var home: ScrollView
+    private lateinit var homeCol: LinearLayout
     private var updateDownloadId = -1L
     private var updateReceiver: BroadcastReceiver? = null
 
@@ -108,7 +111,7 @@ class MainActivity : Activity() {
     /** Plain screen that shows the last crash so it can be sent to Claude. */
     private fun showCrash(text: String) {
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(24), dp(56), dp(24), dp(24)) }
-        col.addView(Ui.text(this, "Worldwide Egg crashed", 22f, bold = true))
+        col.addView(Ui.text(this, "Connectable crashed", 22f, bold = true))
         col.addView(Ui.text(this, "Copy this and send it to Claude.", 14f, color = Ui.SOFT).apply { setPadding(0, dp(6), 0, dp(16)) })
         fun btn(label: String, act: () -> Unit) = col.addView(Ui.text(this, label, 15f, bold = true).apply {
             gravity = Gravity.CENTER; background = Ui.glass(this@MainActivity, 22f); setPadding(0, dp(14), 0, dp(14))
@@ -131,6 +134,7 @@ class MainActivity : Activity() {
         parked = PageList(this, "parked", 2000)
         runtime = Gecko.runtime(this)
         prompts = Prompts(this)
+        Ui.theme = Themes.byId(prefs.themeId)
 
         buildUi()
         restoreTabs()
@@ -217,6 +221,13 @@ class MainActivity : Activity() {
         gecko = GeckoView(this)
         root.addView(gecko, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
+        homeCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL }
+        home = ScrollView(this).apply {
+            addView(homeCol, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            isVerticalScrollBarEnabled = false; visibility = View.GONE
+        }
+        root.addView(home, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+
         progress = View(this).apply {
             setBackgroundColor(Color.parseColor("#F0C890")); pivotX = 0f; scaleX = 0f; alpha = 0f
         }
@@ -225,16 +236,14 @@ class MainActivity : Activity() {
         // ---- tab pill (top-right, away from the palm)
         tabPill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            background = Ui.glass(this@MainActivity, 18f, 0xD8)
-            setPadding(dp(6), dp(4), dp(10), dp(4))
+            setPadding(dp(8), dp(4), dp(12), dp(4))
             elevation = dp(6).toFloat()
         }
-        root.addView(tabPill, FrameLayout.LayoutParams(WRAP_CONTENT, dp(36), Gravity.TOP or Gravity.END))
+        root.addView(tabPill, FrameLayout.LayoutParams(WRAP_CONTENT, dp(42), Gravity.TOP or Gravity.END))
 
         // ---- suggestions (above the bar while typing)
         suggestList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(6), dp(6), dp(6), dp(6)) }
         suggestScroll = ScrollView(this).apply {
-            background = Ui.glass(this@MainActivity, 24f, 0xF0)
             addView(suggestList)
             visibility = View.GONE
             elevation = dp(8).toFloat()
@@ -243,10 +252,9 @@ class MainActivity : Activity() {
         root.addView(suggestScroll, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
 
         // ---- floating bar
-        barHolder = FrameLayout(this).apply { clipChildren = false }
+        barHolder = SwipeUpFrame(this) { showTabs() }.apply { clipChildren = false }
         barFull = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            background = Ui.glass(this@MainActivity, 27f, 0xE8)
             setPadding(dp(6), 0, dp(6), 0)
             elevation = dp(10).toFloat()
         }
@@ -257,7 +265,7 @@ class MainActivity : Activity() {
             Ui.squish(this)
         }
         urlField = EditText(this).apply {
-            background = null; typeface = Ui.MONO; textSize = 15f; setTextColor(Color.WHITE)
+            background = null; typeface = Ui.MONO; textSize = 16f; setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#99F2E8DA")); hint = "Search or type a site"
             isSingleLine = true; maxLines = 1; ellipsize = TextUtils.TruncateAt.END
             gravity = Gravity.CENTER_VERTICAL or Gravity.CENTER_HORIZONTAL
@@ -289,7 +297,7 @@ class MainActivity : Activity() {
         barHolder.addView(barFull, FrameLayout.LayoutParams(MATCH_PARENT, dp(54)))
 
         barMini = Ui.text(this, "", 12.5f, bold = true).apply {
-            gravity = Gravity.CENTER; background = Ui.glass(this@MainActivity, 15f, 0xE0)
+            gravity = Gravity.CENTER
             setPadding(dp(14), 0, dp(14), 0); visibility = View.GONE
             maxLines = 1; ellipsize = TextUtils.TruncateAt.END
             elevation = dp(8).toFloat()
@@ -303,6 +311,8 @@ class MainActivity : Activity() {
             val ime = ins.getInsets(WindowInsets.Type.ime())
             statusInset = bars.top
             bottomInset = maxOf(bars.bottom, ime.bottom)
+            navInset = bars.bottom
+            home.setPadding(0, statusInset + dp(56), 0, navInset + dp(96))
             (gecko.layoutParams as FrameLayout.LayoutParams).topMargin = if (fullscreen) 0 else statusInset
             (progress.layoutParams as FrameLayout.LayoutParams).topMargin = statusInset
             (tabPill.layoutParams as FrameLayout.LayoutParams).apply { topMargin = statusInset + dp(8); marginEnd = dp(12) }
@@ -310,6 +320,7 @@ class MainActivity : Activity() {
             root.requestLayout()
             ins
         }
+        skin()
         setContentView(root)
         window.insetsController?.setSystemBarsAppearance(0,
             WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS)
@@ -333,7 +344,7 @@ class MainActivity : Activity() {
         if (min == minimized || fullscreen) return
         if (min && urlField.hasFocus()) return
         minimized = min
-        val t = ChangeBounds().apply { duration = 320; interpolator = Ui.softBounce }
+        val t = ChangeBounds().apply { duration = 320; interpolator = Ui.softBounce; addTarget(barHolder); addTarget(barFull); addTarget(barMini) }
         TransitionManager.beginDelayedTransition(root, t)
         barFull.visibility = if (min) View.GONE else View.VISIBLE
         barMini.visibility = if (min) View.VISIBLE else View.GONE
@@ -382,7 +393,6 @@ class MainActivity : Activity() {
             val b = Ui.siteBubble(this, t.url.ifBlank { "new" }, 24)
             (b.layoutParams as LinearLayout.LayoutParams).marginStart = if (i == 0) 0 else -dp(6)
             if (t === active) b.alpha = 1f else b.alpha = 0.85f
-            b.setOnClickListener { select(t) }
             tabPill.addView(b)
         }
         val count = Ui.text(this, tabs.size.toString(), 13f, bold = true).apply {
@@ -390,7 +400,6 @@ class MainActivity : Activity() {
         }
         tabPill.addView(count)
         tabPill.setOnClickListener { showTabs() }
-        count.setOnClickListener { showTabs() }
     }
 
     private fun toggleEngine() {
@@ -436,7 +445,10 @@ class MainActivity : Activity() {
     private fun load(url: String) {
         val t = active ?: newTab("", select = true)
         t.url = url
-        ensureSession(t).loadUri(url)
+        showHome(false)
+        val s = ensureSession(t)
+        s.loadUri(url)
+        attachWhenOpen(s, 0)
         refreshBar()
     }
 
@@ -476,8 +488,8 @@ class MainActivity : Activity() {
                 Ui.chip(this@MainActivity, Color.WHITE, 16f))
             setOnClickListener { onClick() }
         }
-        r.addView(Ui.text(this, title, 14.5f, bold = true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
-        if (!sub.isNullOrBlank()) r.addView(Ui.text(this, sub, 11.5f, color = Ui.SOFT).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
+        r.addView(Ui.text(this, title, 16f, bold = true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
+        if (!sub.isNullOrBlank()) r.addView(Ui.text(this, sub, 13f, color = Ui.SOFT).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
         return r
     }
 
@@ -489,7 +501,7 @@ class MainActivity : Activity() {
         tabs.add(idx.coerceIn(0, tabs.size), t)
         if (select) {
             select(t)
-            if (url.isBlank()) main.postDelayed({ urlField.requestFocus(); showKeyboard() }, 150)
+
         } else {
             t.lastUsed = System.currentTimeMillis() - 1
         }
@@ -515,6 +527,7 @@ class MainActivity : Activity() {
             attachWhenOpen(s, 0)
         }
         minimized = true; setMinimized(false)
+        showHome(t.url.isBlank())
         refreshBar(); refreshTabPill(); trimSessions(); saveTabsSoon()
     }
 
@@ -754,16 +767,16 @@ class MainActivity : Activity() {
 
     // ============================================================ sheets
 
-    private fun showSheet(title: String, action: Pair<String, () -> Unit>? = null, fill: (LinearLayout) -> Unit) {
+    private fun showSheet(title: String, action: Pair<String, () -> Unit>? = null, animate: Boolean = true, fill: (LinearLayout) -> Unit) {
         closeSheet(animate = false)
-        hideKeyboard()
+        if (urlField.hasFocus()) hideKeyboard()
         val scrim = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#80000000")); alpha = 0f
             isClickable = true; setOnClickListener { closeSheet() }
         }
-        val panel = LinearLayout(this).apply {
+        val panel = CappedColumn(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = Ui.glass(this@MainActivity, 28f, 0xF4)
+            background = Ui.glass(this@MainActivity, 28f, 0xFA)
             setPadding(dp(10), dp(14), dp(10), dp(10))
             isClickable = true
             elevation = dp(16).toFloat()
@@ -782,19 +795,20 @@ class MainActivity : Activity() {
         panel.addView(ScrollView(this).apply { addView(list); isVerticalScrollBarEnabled = false; isFillViewport = false },
             LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
-        val w = minOf(root.width - dp(16), dp(640))
-        val maxH = (root.height * 0.72f).toInt()
+        val rootW = root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val rootH = root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        val w = minOf(rootW - dp(16), dp(640))
+        panel.maxHeight = (rootH - statusInset - navInset - dp(40)).coerceAtLeast(dp(240))
         scrim.addView(panel, FrameLayout.LayoutParams(w, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
-            bottomMargin = bottomInset + dp(10)
+            bottomMargin = navInset + dp(10)
         })
-        panel.viewTreeObserver.addOnGlobalLayoutListener {
-            if (panel.height > maxH) { panel.layoutParams.height = maxH; panel.requestLayout() }
-        }
         root.addView(scrim, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         sheet = scrim
-        scrim.animate().alpha(1f).setDuration(160).start()
-        panel.translationY = dp(300).toFloat()
-        panel.animate().translationY(0f).setDuration(380).setInterpolator(Ui.softBounce).start()
+        if (animate) {
+            scrim.animate().alpha(1f).setDuration(160).start()
+            panel.translationY = dp(300).toFloat()
+            panel.animate().translationY(0f).setDuration(380).setInterpolator(Ui.softBounce).start()
+        } else scrim.alpha = 1f
     }
 
     private fun closeSheet(animate: Boolean = true) {
@@ -805,7 +819,7 @@ class MainActivity : Activity() {
     }
 
     private fun section(list: LinearLayout, label: String) {
-        list.addView(Ui.text(this, label, 11f, bold = true, color = Ui.LABEL).apply {
+        list.addView(Ui.text(this, label, 12.5f, bold = true, color = Ui.LABEL).apply {
             letterSpacing = 0.25f; setPadding(dp(12), dp(14), dp(12), dp(4))
         })
     }
@@ -821,8 +835,8 @@ class MainActivity : Activity() {
         }
         if (icon != null) { r.addView(icon); (icon.layoutParams as LinearLayout.LayoutParams).marginEnd = dp(12) }
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f) }
-        col.addView(Ui.text(this, title, 14.5f, bold = true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
-        if (sub.isNotBlank()) col.addView(Ui.text(this, sub, 11.5f, color = Ui.SOFT).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
+        col.addView(Ui.text(this, title, 16f, bold = true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
+        if (sub.isNotBlank()) col.addView(Ui.text(this, sub, 13f, color = Ui.SOFT).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
         r.addView(col)
         if (onX != null) r.addView(Ui.text(this, "×", 20f).apply {
             gravity = Gravity.CENTER; layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
@@ -880,44 +894,214 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun showMenu() {
+    // ============================================================ menu (one flat panel)
+
+    private fun showMenu(animate: Boolean = true) {
         val t = active
         val update = Updater.available(this)
-        showSheet("Worldwide Egg") { list ->
-            fun item(label: String, sub: String = "", act: () -> Unit) = list.addView(pageRow(null, label, sub, onClick = act, onSwipe = null))
-            if (update != null) item("⬆  Install update", "Build ${update.build} is ready") { installUpdate(update) }
-            item("＋  New tab") { closeSheet(); newTab("", select = true) }
-            item("⧉  Tabs & parked", "${tabs.size} open · ${parked.items.size} parked") { showTabs() }
-            item("★  Bookmarks", "${bookmarks.items.size} saved") { showBookmarks() }
-            item("↺  History") { showHistory() }
+        showSheet("Connectable", animate = animate) { list ->
+            if (update != null) list.addView(pageRow(null, "⬆  Install update", "Build ${update.build} is ready",
+                onClick = { installUpdate(update) }, onSwipe = null, highlight = true))
+
+            // one-tap actions
+            val acts = ArrayList<Triple<String, String, () -> Unit>>()
+            acts += Triple("＋", "New tab") { closeSheet(); newTab("", select = true); Unit }
+            acts += Triple("⧉", "Tabs") { showTabs() }
+            acts += Triple("★", "Bookmarks") { showBookmarks() }
+            acts += Triple("↺", "History") { showHistory() }
             if (t != null && t.url.isNotBlank()) {
-                item("⟳  Reload") { closeSheet(); t.session?.reload() }
-                item("⇪  Share page", host(t.url)) {
-                    closeSheet()
-                    startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain")
-                        .putExtra(Intent.EXTRA_TEXT, t.url).putExtra(Intent.EXTRA_SUBJECT, t.title), "Share"))
+                acts += Triple("⇪", "Share") { closeSheet(); share(t.url) }
+                acts += Triple("⟳", "Reload") { closeSheet(); t.session?.reload(); Unit }
+                acts += Triple("▭", if (t.desktop) "Mobile" else "Desktop") { closeSheet(); toggleDesktop(t) }
+            }
+            val wide = (root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels) >= dp(560)
+            val perRow = if (wide) 7 else 4
+            acts.chunked(perRow).forEach { chunk ->
+                val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(2), dp(2), dp(2), dp(2)) }
+                chunk.forEach { (icon, label, act) ->
+                    val b = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+                        background = Ui.chip(this@MainActivity, radiusDp = 20f)
+                        setPadding(0, dp(10), 0, dp(10)); isClickable = true
+                        setOnClickListener { act() }
+                        layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) }
+                    }
+                    b.addView(Ui.text(this, icon, 22f, bold = true).apply { gravity = Gravity.CENTER })
+                    b.addView(Ui.text(this, label, 12f, color = Ui.SOFT).apply { gravity = Gravity.CENTER; maxLines = 1 })
+                    Ui.squish(b)
+                    r.addView(b)
                 }
-                item("▭  Desktop site", if (t.desktop) "On for this tab" else "Off") { closeSheet(); toggleDesktop(t) }
+                repeat(perRow - chunk.size) { r.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f)) }
+                list.addView(r)
             }
-            section(list, "SETTINGS")
-            item("⌕  Search with ${prefs.engineName}", "Tap to switch · or long-press the bar") { toggleEngine(); showMenu() }
-            item("⛉  Ad & tracker blocker", if (prefs.adBlock) "On · uBlock Origin" + (if (prefs.ublockInstalled) "" else " (installing…)") else "Off") {
-                prefs.adBlock = !prefs.adBlock; Gecko.syncAdBlock(this); showMenu()
+
+            // settings that change right here
+            section(list, "SEARCH")
+            list.addView(chips(listOf("google" to "Google", "bing" to "Bing"), prefs.engine) {
+                prefs.engine = it; refreshBar(); refreshHome(); showMenu(false)
+            })
+            section(list, "AD & TRACKER BLOCKER")
+            list.addView(chips(listOf("on" to "On · uBlock Origin", "off" to "Off"), if (prefs.adBlock) "on" else "off") {
+                prefs.adBlock = it == "on"; Gecko.syncAdBlock(this); showMenu(false)
+            })
+            section(list, "AUTO-PARK UNUSED TABS")
+            list.addView(chips(listOf("3" to "3 days", "7" to "7 days", "14" to "14 days", "30" to "30 days", "0" to "Never"),
+                prefs.autoParkDays.toString()) { prefs.autoParkDays = it.toInt(); showMenu(false) })
+            section(list, "THEME")
+            list.addView(themePicker())
+
+            section(list, "MORE")
+            list.addView(chips(listOf("import" to "⇩ Import", "clear" to "⌫ Clear site data", "update" to "⬆ Updates · b${Updater.installedBuild(this)}"), "") {
+                when (it) {
+                    "import" -> { closeSheet(); pickImport() }
+                    "clear" -> AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Clear cookies and site data?")
+                        .setMessage("You'll be signed out of websites. Bookmarks, history and tabs stay.")
+                        .setPositiveButton("Clear") { _, _ -> runtime.storageController.clearData(StorageController.ClearFlags.ALL); toast("Cleared") }
+                        .setNegativeButton("Cancel", null).show()
+                    "update" -> checkUpdateNow()
+                }
+            })
+        }
+    }
+
+    /** A horizontally scrolling row of chips; the selected one is highlighted. */
+    private fun chips(options: List<Pair<String, String>>, selected: String, onPick: (String) -> Unit): View {
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(8), dp(2), dp(8), dp(6)) }
+        options.forEach { (id, label) ->
+            row.addView(Ui.text(this, label, 14f, bold = id == selected).apply {
+                background = if (id == selected) Ui.selectedChip(this@MainActivity) else Ui.chip(this@MainActivity)
+                setPadding(dp(16), dp(10), dp(16), dp(10))
+                layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(8) }
+                setOnClickListener { onPick(id) }
+                Ui.squish(this)
+            })
+        }
+        return android.widget.HorizontalScrollView(this).apply { addView(row); isHorizontalScrollBarEnabled = false }
+    }
+
+    private fun themePicker(): View {
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(8), dp(4), dp(8), dp(8)) }
+        Themes.all.forEach { th ->
+            val sel = th.id == Ui.theme.id
+            val cell = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(dp(78), WRAP_CONTENT)
+                isClickable = true
+                setOnClickListener {
+                    prefs.themeId = th.id; Ui.theme = th
+                    skin(); refreshBar(); refreshTabPill(); refreshHome(); showMenu(false)
+                }
             }
-            val days = prefs.autoParkDays
-            item("⏸  Auto-park old tabs", if (days <= 0) "Never" else "After $days days unused") {
-                prefs.autoParkDays = when (days) { 3 -> 7; 7 -> 14; 14 -> 30; 30 -> 0; else -> 3 }; showMenu()
+            cell.addView(View(this).apply {
+                background = android.graphics.drawable.GradientDrawable(android.graphics.drawable.GradientDrawable.Orientation.TL_BR,
+                    intArrayOf(th.glassA or (0xFF shl 24), th.glassB or (0xFF shl 24), th.accent)).apply {
+                    shape = android.graphics.drawable.GradientDrawable.OVAL
+                    setStroke(dp(if (sel) 3 else 1), if (sel) th.accent else Color.parseColor("#66FFFFFF"))
+                }
+                layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
+            })
+            cell.addView(Ui.text(this, th.name, 11f, bold = sel, color = if (sel) th.accent else Ui.SOFT).apply {
+                gravity = Gravity.CENTER; maxLines = 2; setPadding(0, dp(4), 0, 0)
+            })
+            Ui.squish(cell)
+            row.addView(cell)
+        }
+        return android.widget.HorizontalScrollView(this).apply { addView(row); isHorizontalScrollBarEnabled = false }
+    }
+
+    /** Re-applies the current theme to the always-visible pieces. */
+    private fun skin() {
+        root.setBackgroundColor(Ui.theme.bg)
+        window.decorView.setBackgroundColor(Ui.theme.bg)
+        tabPill.background = Ui.glass(this, 21f, 0xF0)
+        suggestScroll.background = Ui.glass(this, 24f, 0xF8)
+        barFull.background = Ui.glass(this, 27f, 0xF4)
+        barMini.background = Ui.glass(this, 15f, 0xF2)
+        progress.setBackgroundColor(Ui.ACCENT)
+        engineChip.background = Ui.chip(this, radiusDp = 18f)
+    }
+
+    // ============================================================ home screen
+
+    private fun showHome(on: Boolean) {
+        if (on) {
+            refreshHome()
+            if (home.visibility != View.VISIBLE) {
+                home.visibility = View.VISIBLE; home.alpha = 0f
+                home.animate().alpha(1f).setDuration(200).start()
             }
-            item("⇩  Import bookmarks or history", "Edge/Chrome bookmarks .html · Google Takeout history .json") { closeSheet(); pickImport() }
-            item("⌫  Clear cookies & site data") {
-                AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Clear cookies and site data?")
-                    .setMessage("You'll be signed out of websites. Bookmarks, history and tabs stay.")
-                    .setPositiveButton("Clear") { _, _ ->
-                        runtime.storageController.clearData(StorageController.ClearFlags.ALL)
-                        toast("Cleared"); closeSheet()
-                    }.setNegativeButton("Cancel", null).show()
+        } else home.visibility = View.GONE
+    }
+
+    private fun refreshHome() {
+        if (!::homeCol.isInitialized) return
+        homeCol.removeAllViews()
+        val w = root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val colW = minOf(w - dp(32), dp(640))
+        fun add(v: View, top: Int = 0) = homeCol.addView(v, LinearLayout.LayoutParams(colW, WRAP_CONTENT).apply { topMargin = top })
+
+        add(Ui.text(this, "Connectable", 30f, bold = true).apply { gravity = Gravity.CENTER })
+        add(Ui.text(this, java.time.LocalDate.now().format(java.time.format.DateTimeFormatter.ofPattern("EEEE, MMMM d")), 14f, color = Ui.SOFT)
+            .apply { gravity = Gravity.CENTER }, dp(4))
+
+        // big search bubble
+        add(Ui.text(this, "⌕  Search ${prefs.engineName} or type a site", 16f).apply {
+            gravity = Gravity.CENTER_VERTICAL; background = Ui.glass(this@MainActivity, 28f, 0xF4)
+            setPadding(dp(22), dp(18), dp(22), dp(18)); maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+            setOnClickListener { urlField.requestFocus(); showKeyboard() }
+            Ui.squish(this)
+        }, dp(24))
+
+        val perRow = if (colW >= dp(520)) 6 else 4
+        fun tiles(label: String, pages: List<Page>) {
+            if (pages.isEmpty()) return
+            add(Ui.text(this, label, 12.5f, bold = true, color = Ui.LABEL).apply { letterSpacing = 0.25f; setPadding(dp(6), 0, 0, dp(6)) }, dp(26))
+            val panel = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; background = Ui.glass(this@MainActivity, 24f, 0xEC); setPadding(dp(6), dp(10), dp(6), dp(10))
             }
-            item("⬆  Check for updates", "You're on build ${Updater.installedBuild(this)}") { checkUpdateNow() }
+            pages.chunked(perRow).forEach { chunk ->
+                val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                chunk.forEach { p ->
+                    val cell = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+                        setPadding(dp(2), dp(6), dp(2), dp(6)); isClickable = true
+                        setOnClickListener { load(p.url) }
+                        layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+                    }
+                    cell.addView(Ui.siteBubble(this, p.url, 46))
+                    cell.addView(Ui.text(this, p.title.ifBlank { host(p.url) }.take(40), 12f, color = Ui.SOFT).apply {
+                        gravity = Gravity.CENTER; maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(2), dp(6), dp(2), 0)
+                    })
+                    Ui.squish(cell)
+                    r.addView(cell)
+                }
+                repeat(perRow - chunk.size) { r.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f)) }
+                panel.addView(r)
+            }
+            add(panel)
+        }
+        tiles("BOOKMARKS", bookmarks.items.take(perRow * 2))
+        val bookmarked = bookmarks.items.map { host(it.url) }.toSet()
+        val most = history.items.take(3000).groupBy { host(it.url) }
+            .filterKeys { it !in bookmarked && it.isNotBlank() }
+            .entries.sortedByDescending { it.value.size }.take(perRow * 2)
+            .map { (h, pages) -> Page("https://${Uri.parse(pages.first().url).host ?: h}/", h) }
+        tiles("MOST VISITED", most)
+
+        if (parked.items.isNotEmpty()) {
+            add(Ui.text(this, "PARKED", 12.5f, bold = true, color = Ui.LABEL).apply { letterSpacing = 0.25f; setPadding(dp(6), 0, 0, dp(6)) }, dp(26))
+            val panel = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; background = Ui.glass(this@MainActivity, 24f, 0xEC); setPadding(dp(4), dp(6), dp(4), dp(6))
+            }
+            parked.items.take(5).forEach { p ->
+                panel.addView(pageRow(Ui.siteBubble(this, p.url, 32), p.label, "${host(p.url)} · ${ago(p.time)}",
+                    onClick = { parked.remove(p.url); active?.title = p.title; load(p.url) }, onSwipe = null))
+            }
+            add(panel)
+        }
+        if (bookmarks.items.isEmpty() && history.items.isEmpty()) {
+            add(Ui.text(this, "Tip: ⋯ › Import brings in your Edge or Chrome bookmarks. Swipe up on the bar for your tabs.", 13f, color = Ui.SOFT)
+                .apply { gravity = Gravity.CENTER; setPadding(dp(12), 0, dp(12), 0) }, dp(28))
         }
     }
 
@@ -982,14 +1166,14 @@ class MainActivity : Activity() {
         Thread {
             val r = try { Updater.check(this, 0L) } catch (_: Throwable) { null }
             main.post {
-                if (r == null) toast("You're up to date") else { menuBtn.text = "⋯•"; menuBtn.setTextColor(Ui.LABEL); showMenu() }
+                if (r == null) toast("You're up to date") else { menuBtn.text = "⋯•"; menuBtn.setTextColor(Ui.LABEL); showMenu(false) }
             }
         }.start()
     }
 
     private fun installUpdate(r: Updater.Release) {
         if (!Updater.canInstall(this)) {
-            toast("Allow Worldwide Egg to install updates, then tap again")
+            toast("Allow Connectable to install updates, then tap again")
             startActivity(Updater.installPermissionIntent(this)); return
         }
         closeSheet()

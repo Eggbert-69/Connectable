@@ -45,3 +45,37 @@ class Swipe(private val row: View, private val onSwiped: () -> Unit) : View.OnTo
         return false
     }
 }
+
+/** Holds the search bar; a quick swipe up on it opens the tab list. Taps and typing pass through. */
+class SwipeUpFrame(c: android.content.Context, private val onSwipeUp: () -> Unit) : android.widget.FrameLayout(c) {
+    private var downX = 0f; private var downY = 0f
+    private var fired = false
+    private val slop = ViewConfiguration.get(c).scaledTouchSlop
+
+    override fun onInterceptTouchEvent(e: MotionEvent): Boolean {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> { downX = e.rawX; downY = e.rawY; fired = false }
+            MotionEvent.ACTION_MOVE -> {
+                val dy = e.rawY - downY; val dx = e.rawX - downX
+                if (!fired && dy < -slop * 2.5f && abs(dy) > abs(dx) * 1.3f) return true
+            }
+        }
+        return false
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (e.actionMasked == MotionEvent.ACTION_MOVE || e.actionMasked == MotionEvent.ACTION_UP) {
+            if (!fired) {
+                fired = true
+                performHapticFeedback(android.view.HapticFeedbackConstants.CONTEXT_CLICK)
+                animate().translationY(-dp(14f)).setDuration(90).withEndAction {
+                    animate().translationY(0f).setDuration(260).setInterpolator(Ui.bounce).start()
+                }.start()
+                onSwipeUp()
+            }
+        }
+        return true
+    }
+
+    private fun dp(v: Float) = v * resources.displayMetrics.density
+}

@@ -1,10 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
-    <!-- egg -->
-    <path android:fillColor="#FFFFFFFF"
-        android:pathData="M54,24 C40,24 31,46 31,60 C31,74 41,84 54,84 C67,84 77,74 77,60 C77,46 68,24 54,24 Z" />
-    <!-- globe lines -->
-    <path android:strokeColor="#FF3A2A1A" android:strokeWidth="2.6" android:fillColor="#00000000"
-        android:pathData="M54,36 C46,44 46,74 54,82 M54,36 C62,44 62,74 54,82 M35,58 L73,58 M38,46 L70,46 M37,70 L71,70 M54,36 L54,82" />
+    <!-- cable coming up from the bottom -->
+    <path android:fillColor="#FFE9DECF" android:pathData="M48,72 L60,72 L60,92 L48,92 Z" />
+    <!-- strain relief boot -->
+    <path android:fillColor="#FFF0C890" android:pathData="M42,62 L66,62 L63,74 L45,74 Z" />
+    <!-- clear RJ45 plug body -->
+    <path android:fillColor="#FFFFFFFF" android:pathData="M36,30 Q36,26 40,26 L68,26 Q72,26 72,30 L72,62 L36,62 Z" />
+    <!-- latch tab -->
+    <path android:fillColor="#FFFFFFFF" android:pathData="M47,62 L61,62 L59,70 L49,70 Z" />
+    <!-- gold contacts -->
+    <path android:fillColor="#FFC27A4A"
+        android:pathData="M40,29 h2.6 v10 h-2.6 Z M44.2,29 h2.6 v10 h-2.6 Z M48.4,29 h2.6 v10 h-2.6 Z M52.6,29 h2.6 v10 h-2.6 Z M56.8,29 h2.6 v10 h-2.6 Z M61,29 h2.6 v10 h-2.6 Z M65.2,29 h2.6 v10 h-2.6 Z" />
+    <!-- coloured wire hints -->
+    <path android:fillColor="#FF73391D" android:pathData="M41,44 h26 v3 h-26 Z" />
+    <path android:fillColor="#FF5F7A3E" android:pathData="M41,50 h26 v3 h-26 Z" />
 </vector>

@@ -71,6 +71,10 @@ class Prefs(context: Context) {
         get() = p.getBoolean("ublock", false)
         set(v) = p.edit().putBoolean("ublock", v).apply()
 
+    var themeId: String
+        get() = p.getString("theme", "garden") ?: "garden"
+        set(v) = p.edit().putString("theme", v).apply()
+
     fun searchUrl(q: String): String {
         val e = Uri.encode(q)
         return if (engine == "bing") "https://www.bing.com/search?q=$e" else "https://www.google.com/search?q=$e"
