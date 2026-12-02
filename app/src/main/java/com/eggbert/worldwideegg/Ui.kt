@@ -289,3 +289,11 @@ class CappedColumn(c: Context) : LinearLayout(c) {
         super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST))
     }
 }
+
+/** A ScrollView that wraps its content but never grows past [maxHeight]. */
+class CappedScroll(c: Context) : android.widget.ScrollView(c) {
+    var maxHeight = Int.MAX_VALUE
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(maxHeight, MeasureSpec.AT_MOST))
+    }
+}

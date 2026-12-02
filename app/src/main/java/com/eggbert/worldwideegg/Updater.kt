@@ -59,7 +59,7 @@ object Updater {
                         if (x.optString("name").endsWith(".apk")) { apk = x.optString("browser_download_url"); break }
                     }
                 }
-            } else lastError = "GitHub said ${conn.responseCode}"
+            } else lastError = if (conn.responseCode == 404) "the Connectable repo on GitHub is private, so the app can't see its releases" else "GitHub said ${conn.responseCode}"
         } catch (e: Throwable) { if (lastError.isBlank()) lastError = e.message ?: e.javaClass.simpleName }
 
         val build = tag?.let { Regex("""build(\d+)""").find(it)?.groupValues?.get(1)?.toLongOrNull() } ?: 0L

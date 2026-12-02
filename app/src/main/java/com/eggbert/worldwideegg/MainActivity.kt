@@ -84,7 +84,7 @@ class MainActivity : Activity() {
     private lateinit var urlField: EditText
     private lateinit var starBtn: TextView
     private lateinit var menuBtn: TextView
-    private lateinit var suggestScroll: ScrollView
+    private lateinit var suggestScroll: CappedScroll
     private lateinit var suggestList: LinearLayout
     private var sheet: FrameLayout? = null
     private lateinit var findBar: LinearLayout
@@ -280,7 +280,7 @@ class MainActivity : Activity() {
 
         // ---- suggestions (above the bar while typing)
         suggestList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(6), dp(6), dp(6), dp(6)) }
-        suggestScroll = ScrollView(this).apply {
+        suggestScroll = CappedScroll(this).apply {
             addView(suggestList)
             visibility = View.GONE
             elevation = dp(8).toFloat()
@@ -399,10 +399,13 @@ class MainActivity : Activity() {
         (barHolder.layoutParams as FrameLayout.LayoutParams).apply {
             width = if (minimized) WRAP_CONTENT else barW; bottomMargin = bottomInset + dp(10)
         }
+        // only as tall as its rows, and never above the status bar, even with the keyboard up
+        val rootH = root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        val bottom = bottomInset + dp(10) + dp(54) + dp(8)
         (suggestScroll.layoutParams as FrameLayout.LayoutParams).apply {
-            width = barW; bottomMargin = bottomInset + dp(10) + dp(54) + dp(8)
-            height = minOf(dp(420), (root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels) / 2)
+            width = barW; bottomMargin = bottom; height = WRAP_CONTENT
         }
+        suggestScroll.maxHeight = minOf(dp(460), rootH - bottom - statusInset - dp(12)).coerceAtLeast(dp(120))
         barHolder.requestLayout(); suggestScroll.requestLayout()
     }
 
