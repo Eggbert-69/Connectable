@@ -845,8 +845,18 @@ class MainActivity : Activity() {
             urlField.hasFocus() -> hideKeyboard()
             t?.canGoBack == true -> t.session?.goBack()
             t != null && t.parentId >= 0 && tabs.any { it.id == t.parentId } -> closeTab(t)
+            // nothing left to go back to on this page: go to the home screen instead of leaving the app
+            t != null && t.url.isNotBlank() -> backToHome(t)
             else -> moveTaskToBack(true)
         }
+    }
+
+    private fun backToHome(t: Tab) {
+        capture()
+        if (gecko.session === t.session) gecko.releaseSession()
+        t.session?.close(); t.session = null
+        t.url = ""; t.title = ""; t.stateJson = null; t.canGoBack = false
+        select(t)
     }
 
     // ============================================================ bookmarks
