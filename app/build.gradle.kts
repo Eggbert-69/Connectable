@@ -1,16 +1,15 @@
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
 }
 
 android {
     namespace = "com.eggbert.worldwideegg"
-    compileSdk = 35
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "com.eggbert.worldwideegg"
         minSdk = 31
-        targetSdk = 35
+        targetSdk = 36
         versionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
         versionName = "0.1." + (System.getenv("GITHUB_RUN_NUMBER") ?: "0")
         ndk { abiFilters += listOf("arm64-v8a") }
@@ -36,11 +35,10 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlinOptions { jvmTarget = "17" }
     packaging { jniLibs { useLegacyPackaging = true } }
 }
 
-val geckoviewVersion: String by lazy { (findProperty("geckoviewVersion") as String?) ?: "+" }
+val geckoviewVersion: String by lazy { (findProperty("geckoviewVersion") as String?) ?: "161.0.20261118180411" }
 
 dependencies {
     implementation("org.mozilla.geckoview:geckoview:$geckoviewVersion")

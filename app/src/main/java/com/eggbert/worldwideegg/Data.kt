@@ -1,0 +1,90 @@
+package com.eggbert.worldwideegg
+
+import android.content.Context
+import android.net.Uri
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+data class Page(val url: String, val title: String, val time: Long = System.currentTimeMillis()) {
+    fun json(): JSONObject = JSONObject().put("u", url).put("t", title).put("ts", time)
+    val label: String get() = title.ifBlank { host(url) }
+
+    companion object {
+        fun of(o: JSONObject) = Page(o.optString("u"), o.optString("t"), o.optLong("ts"))
+    }
+}
+
+fun host(url: String): String = try {
+    (Uri.parse(url).host ?: url).removePrefix("www.").removePrefix("m.")
+} catch (_: Exception) { url }
+
+/** Simple JSON-file backed lists. Everything stays on the phone. */
+class PageList(context: Context, name: String, private val max: Int) {
+    private val file = File(context.filesDir, "$name.json")
+    val items: MutableList<Page> = load()
+
+    private fun load(): MutableList<Page> = try {
+        val a = JSONArray(file.readText())
+        MutableList(a.length()) { Page.of(a.getJSONObject(it)) }
+    } catch (_: Exception) { mutableListOf() }
+
+    fun save() {
+        while (items.size > max) items.removeAt(items.size - 1)
+        val a = JSONArray(); items.forEach { a.put(it.json()) }
+        try {
+            val tmp = File(file.path + ".tmp"); tmp.writeText(a.toString()); tmp.renameTo(file)
+        } catch (_: Exception) { }
+    }
+
+    /** Puts the page first, replacing any older copy of the same URL. */
+    fun addFront(p: Page) {
+        items.removeAll { it.url == p.url }
+        items.add(0, p)
+        save()
+    }
+
+    fun remove(url: String) { items.removeAll { it.url == url }; save() }
+    fun contains(url: String) = items.any { it.url == url }
+}
+
+class Prefs(context: Context) {
+    private val p = context.getSharedPreferences("wwe", Context.MODE_PRIVATE)
+
+    var engine: String
+        get() = p.getString("engine", "google") ?: "google"
+        set(v) = p.edit().putString("engine", v).apply()
+
+    var adBlock: Boolean
+        get() = p.getBoolean("adblock", true)
+        set(v) = p.edit().putBoolean("adblock", v).apply()
+
+    var autoParkDays: Int
+        get() = p.getInt("autopark_days", 7)
+        set(v) = p.edit().putInt("autopark_days", v).apply()
+
+    var desktopSites: Boolean
+        get() = p.getBoolean("desktop", false)
+        set(v) = p.edit().putBoolean("desktop", v).apply()
+
+    var ublockInstalled: Boolean
+        get() = p.getBoolean("ublock", false)
+        set(v) = p.edit().putBoolean("ublock", v).apply()
+
+    fun searchUrl(q: String): String {
+        val e = Uri.encode(q)
+        return if (engine == "bing") "https://www.bing.com/search?q=$e" else "https://www.google.com/search?q=$e"
+    }
+
+    val engineName get() = if (engine == "bing") "Bing" else "Google"
+}
+
+/** Turns what was typed into a URL, or a search. */
+fun toUrl(input: String, prefs: Prefs): String {
+    val t = input.trim()
+    if (t.isEmpty()) return ""
+    if (Regex("""^[a-zA-Z][a-zA-Z0-9+.-]*://""").containsMatchIn(t) || t.startsWith("about:")) return t
+    if (!t.contains(' ') && Regex("""^[^\s/]+\.[a-zA-Z]{2,}(:\d+)?(/.*)?$""").matches(t)) return "https://$t"
+    if (!t.contains(' ') && Regex("""^localhost(:\d+)?(/.*)?$|^\d{1,3}(\.\d{1,3}){3}(:\d+)?(/.*)?$""").matches(t)) return "http://$t"
+    return prefs.searchUrl(t)
+}
