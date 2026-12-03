@@ -27,7 +27,7 @@ jobs:
       - run: cp app/build/outputs/apk/release/app-release.apk Connectable.apk
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.9-build${{ github.run_number }}
-          name: Connectable 0.9 (build ${{ github.run_number }})
+          tag_name: v0.10-build${{ github.run_number }}
+          name: Connectable 0.10 (build ${{ github.run_number }})
           files: Connectable.apk
           make_latest: true

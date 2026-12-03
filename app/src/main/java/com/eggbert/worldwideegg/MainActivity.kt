@@ -276,7 +276,8 @@ class MainActivity : Activity() {
             setPadding(dp(8), dp(4), dp(12), dp(4))
             elevation = dp(6).toFloat()
         }
-        root.addView(tabPill, FrameLayout.LayoutParams(WRAP_CONTENT, dp(42), Gravity.TOP or Gravity.END))
+        root.addView(tabPill, FrameLayout.LayoutParams(WRAP_CONTENT, dp(42), Gravity.TOP or Gravity.START))
+        makePillDraggable()
 
         // ---- suggestions (above the bar while typing)
         suggestList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(6), dp(6), dp(6), dp(6)) }
@@ -377,7 +378,7 @@ class MainActivity : Activity() {
             home.setPadding(0, statusInset + dp(24), 0, navInset + dp(96))
             (gecko.layoutParams as FrameLayout.LayoutParams).topMargin = if (fullscreen) 0 else statusInset
             (progress.layoutParams as FrameLayout.LayoutParams).topMargin = statusInset
-            (tabPill.layoutParams as FrameLayout.LayoutParams).apply { topMargin = statusInset + dp(8); marginEnd = dp(12) }
+            main.post { placePill(animate = false) }
             sizeBar()
             root.requestLayout()
             ins
@@ -409,6 +410,7 @@ class MainActivity : Activity() {
         if (sheet != null) closeSheet(animate = false)
         if (findBar.visibility != View.VISIBLE) setMinimized(minimized)
         refreshTabPill()
+        placePill(animate = false)
     }
 
     private fun barWidth(): Int {
@@ -498,6 +500,75 @@ class MainActivity : Activity() {
         }
         tabPill.addView(count)
         tabPill.setOnClickListener { showTabs() }
+        tabPill.post { placePill(animate = false) }
+    }
+
+    // ---- the tab bubble: drag it anywhere; it sticks to the nearest side
+    private val pillPrefs get() = getSharedPreferences("pill", MODE_PRIVATE)
+
+    private fun pillBounds(): IntArray {
+        val rw = root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val rh = root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        val pw = tabPill.width.takeIf { it > 0 } ?: dp(90)
+        val ph = dp(42)
+        val minY = statusInset + dp(8)
+        val maxY = (rh - bottomInset - dp(54 + 10 + 12) - ph).coerceAtLeast(minY)
+        return intArrayOf(rw, pw, minY, maxY)
+    }
+
+    private fun placePill(animate: Boolean) {
+        if (!::tabPill.isInitialized) return
+        val (rw, pw, minY, maxY) = pillBounds().let { listOf(it[0], it[1], it[2], it[3]) }
+        val right = pillPrefs.getBoolean("right", true)
+        val frac = pillPrefs.getFloat("y", 0f)
+        val x = if (right) rw - pw - dp(12) else dp(12)
+        val y = (minY + (maxY - minY) * frac).toInt()
+        val lp = tabPill.layoutParams as FrameLayout.LayoutParams
+        if (animate) {
+            tabPill.animate().translationX((x - lp.leftMargin).toFloat()).translationY((y - lp.topMargin).toFloat())
+                .setDuration(320).setInterpolator(Ui.softBounce).withEndAction {
+                    tabPill.translationX = 0f; tabPill.translationY = 0f
+                    lp.leftMargin = x; lp.topMargin = y; tabPill.layoutParams = lp
+                }.start()
+        } else {
+            tabPill.translationX = 0f; tabPill.translationY = 0f
+            lp.leftMargin = x; lp.topMargin = y; tabPill.layoutParams = lp
+        }
+    }
+
+    private fun makePillDraggable() {
+        var downX = 0f; var downY = 0f; var dragging = false
+        val slop = android.view.ViewConfiguration.get(this).scaledTouchSlop
+        tabPill.setOnTouchListener { v, e ->
+            val lp = v.layoutParams as FrameLayout.LayoutParams
+            when (e.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> { downX = e.rawX; downY = e.rawY; dragging = false; true }
+                android.view.MotionEvent.ACTION_MOVE -> {
+                    val dx = e.rawX - downX; val dy = e.rawY - downY
+                    if (!dragging && kotlin.math.hypot(dx, dy) > slop * 1.5f) {
+                        dragging = true
+                        v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        v.animate().scaleX(1.12f).scaleY(1.12f).setDuration(120).start()
+                    }
+                    if (dragging) { v.translationX = dx; v.translationY = dy }
+                    true
+                }
+                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                    if (dragging) {
+                        val (rw, pw, minY, maxY) = pillBounds().let { listOf(it[0], it[1], it[2], it[3]) }
+                        val cx = lp.leftMargin + v.translationX + pw / 2f
+                        val y = (lp.topMargin + v.translationY).coerceIn(minY.toFloat(), maxY.toFloat())
+                        pillPrefs.edit().putBoolean("right", cx > rw / 2f)
+                            .putFloat("y", if (maxY > minY) (y - minY) / (maxY - minY) else 0f).apply()
+                        v.animate().scaleX(1f).scaleY(1f).setDuration(260).setInterpolator(Ui.bounce).start()
+                        placePill(animate = true)
+                    } else if (e.actionMasked == android.view.MotionEvent.ACTION_UP) v.performClick()
+                    dragging = false
+                    true
+                }
+                else -> false
+            }
+        }
     }
 
     private fun toggleEngine() {
