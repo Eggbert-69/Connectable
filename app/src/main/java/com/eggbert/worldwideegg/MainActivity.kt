@@ -1335,8 +1335,9 @@ class MainActivity : Activity() {
                 list.addView(chips(listOf("15" to "Every 15s", "60" to "Every minute", "300" to "Every 5 min", "0" to "Each visit"), prefs.bgInterval.toString()) {
                     prefs.bgInterval = it.toInt(); scheduleBg(); showMenu(false)
                 })
-                list.addView(chips(listOf("add" to "＋ Add photos ($n)", "clear" to "Remove all"), "") {
-                    if (it == "add") { closeSheet(); pickBackgroundPhotos() }
+                list.addView(chips(listOf("manage" to "🖼 Adjust photos ($n)", "add" to "＋ Add", "clear" to "Remove all"), "") {
+                    if (it == "manage") showPhotoManager()
+                    else if (it == "add") { closeSheet(); pickBackgroundPhotos() }
                     else { bgPhotos().forEach { f -> f.delete() }; prefs.homeBg = "glow"; applyHomeBackground(); showMenu(false) }
                 })
             }
@@ -1782,6 +1783,7 @@ class MainActivity : Activity() {
                 if (bmp == null) return@post
                 val (front, back) = if (homeBgB.alpha > 0.5f) homeBgB to homeBgA else homeBgA to homeBgB
                 back.setImageBitmap(bmp)
+                fitPhoto(back, bmp, photoFocus(file.name))
                 back.scaleX = 1f; back.scaleY = 1f
                 val drift = (prefs.bgInterval.takeIf { it > 0 } ?: 20) * 1000L
                 back.animate().scaleX(1.08f).scaleY(1.08f).setDuration(drift + 1500).setInterpolator(android.view.animation.LinearInterpolator()).start()
@@ -1793,6 +1795,80 @@ class MainActivity : Activity() {
                 scheduleBg()
             }
         }.start()
+    }
+
+    private fun rotated(b: android.graphics.Bitmap, deg: Int): android.graphics.Bitmap =
+        android.graphics.Bitmap.createBitmap(b, 0, 0, b.width, b.height, android.graphics.Matrix().apply { postRotate(deg.toFloat()) }, true)
+
+    private val focusPrefs get() = getSharedPreferences("photo_focus", MODE_PRIVATE)
+    /** 0 = keep the top in frame, 0.5 = middle, 1 = bottom */
+    private fun photoFocus(name: String) = focusPrefs.getFloat(name, 0.5f)
+
+    /** Fills the view like centre-crop, but keeps the chosen part of the photo in frame. */
+    private fun fitPhoto(v: android.widget.ImageView, bmp: android.graphics.Bitmap, focus: Float) {
+        v.scaleType = android.widget.ImageView.ScaleType.MATRIX
+        fun apply() {
+            val vw = v.width.toFloat().takeIf { it > 0 } ?: root.width.toFloat()
+            val vh = v.height.toFloat().takeIf { it > 0 } ?: root.height.toFloat()
+            if (vw <= 0 || vh <= 0) return
+            val s = maxOf(vw / bmp.width, vh / bmp.height)
+            val dx = (vw - bmp.width * s) / 2f
+            val dy = (vh - bmp.height * s) * focus
+            v.imageMatrix = android.graphics.Matrix().apply { setScale(s, s); postTranslate(dx, dy) }
+            v.pivotX = vw / 2f; v.pivotY = vh * focus
+        }
+        apply(); v.post { apply() }
+    }
+
+    /** Rotate, re-frame or remove each home-screen photo. */
+    private fun showPhotoManager() {
+        showSheet("Home photos · ${bgPhotos().size}", "＋ Add" to { closeSheet(); pickBackgroundPhotos() }) { list ->
+            list.addView(Ui.text(this, "↻ turns a photo · Top / Middle / Bottom picks what stays in frame", 12f, color = Ui.SOFT).apply { setPadding(dp(12), 0, dp(12), dp(8)) })
+            val wide = (root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels) >= dp(560)
+            val per = if (wide) 3 else 2
+            val w = (minOf(root.width - dp(16), dp(640)) - dp(40)) / per
+            bgPhotos().chunked(per).forEach { chunk ->
+                val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(6), dp(4), dp(6), dp(4)) }
+                chunk.forEach { f ->
+                    val cell = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; layoutParams = LinearLayout.LayoutParams(w, WRAP_CONTENT).apply { marginEnd = dp(8) } }
+                    val thumb = android.widget.ImageView(this).apply {
+                        clipToOutline = true
+                        outlineProvider = object : android.view.ViewOutlineProvider() {
+                            override fun getOutline(v: View, o: android.graphics.Outline) { o.setRoundRect(0, 0, v.width, v.height, dp(14).toFloat()) }
+                        }
+                    }
+                    val small = try {
+                        android.graphics.BitmapFactory.decodeFile(f.path, android.graphics.BitmapFactory.Options().apply { inSampleSize = 4 })
+                    } catch (_: Throwable) { null }
+                    if (small != null) { thumb.setImageBitmap(small); thumb.post { fitPhoto(thumb, small, photoFocus(f.name)) } }
+                    cell.addView(thumb, LinearLayout.LayoutParams(MATCH_PARENT, (w * 1.15f).toInt()))
+                    val tools = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setPadding(0, dp(6), 0, 0) }
+                    fun tool(label: String, sel: Boolean = false, act: () -> Unit) = tools.addView(Ui.text(this, label, 13f, bold = true).apply {
+                        gravity = Gravity.CENTER; background = if (sel) Ui.selectedChip(this@MainActivity, 12f) else Ui.chip(this@MainActivity, radiusDp = 12f)
+                        layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(4) }
+                        setOnClickListener { act() }
+                    })
+                    tool("↻") {
+                        Thread {
+                            try {
+                                val full = android.graphics.BitmapFactory.decodeFile(f.path)
+                                val r = rotated(full, 90)
+                                f.outputStream().use { r.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, it) }
+                            } catch (_: Throwable) { }
+                            main.post { showPhotoManager(); if (homeWrap.visibility == View.VISIBLE) { bgIndex = (bgIndex - 1 + bgPhotos().size) % maxOf(1, bgPhotos().size); nextBackground(false) } }
+                        }.start()
+                    }
+                    val fo = photoFocus(f.name)
+                    tool("Top", fo == 0f) { focusPrefs.edit().putFloat(f.name, 0f).apply(); showPhotoManager() }
+                    tool("Mid", fo == 0.5f) { focusPrefs.edit().putFloat(f.name, 0.5f).apply(); showPhotoManager() }
+                    tool("Bot", fo == 1f) { focusPrefs.edit().putFloat(f.name, 1f).apply(); showPhotoManager() }
+                    tool("×") { f.delete(); focusPrefs.edit().remove(f.name).apply(); if (bgPhotos().isEmpty()) { prefs.homeBg = "glow"; applyHomeBackground() }; showPhotoManager() }
+                    cell.addView(tools)
+                    row.addView(cell)
+                }
+                list.addView(row)
+            }
+        }
     }
 
     private fun pickBackgroundPhotos() {
@@ -1819,9 +1895,21 @@ class MainActivity : Activity() {
                     contentResolver.openInputStream(u)?.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) }
                     var sample = 1
                     while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= longSide) sample *= 2
-                    val bmp = contentResolver.openInputStream(u)?.use {
+                    var bmp = contentResolver.openInputStream(u)?.use {
                         android.graphics.BitmapFactory.decodeStream(it, null, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample })
                     } ?: return@forEachIndexed
+                    // phones store "which way is up" separately; apply it so nothing lands sideways
+                    val deg = try {
+                        contentResolver.openInputStream(u)?.use { s ->
+                            when (android.media.ExifInterface(s).getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1)) {
+                                android.media.ExifInterface.ORIENTATION_ROTATE_90, android.media.ExifInterface.ORIENTATION_TRANSPOSE -> 90
+                                android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                                android.media.ExifInterface.ORIENTATION_ROTATE_270, android.media.ExifInterface.ORIENTATION_TRANSVERSE -> 270
+                                else -> 0
+                            }
+                        } ?: 0
+                    } catch (_: Exception) { 0 }
+                    if (deg != 0) bmp = rotated(bmp, deg)
                     File(bgDir, "p_${System.currentTimeMillis()}_$i.jpg").outputStream().use { bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 86, it) }
                     n++
                 } catch (_: Exception) { }
@@ -2085,6 +2173,21 @@ class MainActivity : Activity() {
             cards += c
         }
 
+        // News for you
+        run {
+            val c = glanceCard("FOR YOU", "Topics" to { editNewsTopics() })
+            val items = News.cached(this)
+            if (items.isEmpty()) glanceLine(c, "Gathering headlines…", News.topics(this).joinToString(" · "))
+            // a mix: newest first, at most 2 per topic in the short list
+            val perTopic = HashMap<String, Int>()
+            items.filter { (perTopic.merge(it.topic, 1, Int::plus) ?: 0) <= 2 }.take(6).forEach { n ->
+                glanceLine(c, n.title, listOf(n.source, ago(n.time), n.topic).filter { it.isNotBlank() }.joinToString(" · ")) {
+                    showGlance(false); newTab(n.url, select = true)
+                }
+            }
+            cards += c
+        }
+
         // Work
         run {
             val c = glanceCard("WORK", "Link" to { askIcsLink() })
@@ -2157,6 +2260,7 @@ class MainActivity : Activity() {
 
         if (fetch) Thread {
             val wx = GlanceWeather.fetch(this)
+            try { News.refresh(this) } catch (_: Exception) { }
             val url = prefs.icsUrl
             if (url.isNotBlank()) try {
                 val list = Ics.parse(Ics.fetch(url))
@@ -2166,6 +2270,39 @@ class MainActivity : Activity() {
             } catch (_: Exception) { }
             main.post { if (wx != null) glanceWeather = wx; if (glanceShown) refreshGlance(false) }
         }.start()
+    }
+
+    private fun editNewsTopics() {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(6), dp(20), 0) }
+        val topics = News.topics(this).toMutableList()
+        val listView = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fun redraw() {
+            listView.removeAllViews()
+            topics.forEach { t ->
+                val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(4), 0, dp(4)) }
+                r.addView(Ui.text(this, t, 15f).apply { layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f) })
+                r.addView(Ui.text(this, "×", 20f, bold = true).apply {
+                    gravity = Gravity.CENTER; layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+                    setOnClickListener { topics.remove(t); redraw() }
+                })
+                listView.addView(r)
+            }
+        }
+        redraw()
+        box.addView(listView)
+        val field = EditText(this).apply { hint = "Add a topic (e.g. Nintendo, NC State)"; isSingleLine = true; imeOptions = EditorInfo.IME_ACTION_DONE }
+        field.setOnEditorActionListener { _, _, _ -> val t = field.text.toString().trim(); if (t.isNotBlank()) { topics += t; field.setText(""); redraw() }; true }
+        box.addView(field)
+        val d = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("News topics").setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Save") { _, _ ->
+                val extra = field.text.toString().trim(); if (extra.isNotBlank()) topics += extra
+                News.setTopics(this, topics.distinct()); toast("Updating headlines…")
+                Thread { News.refresh(this, force = true); main.post { if (glanceShown) refreshGlance(false) } }.start()
+            }
+            .setNeutralButton("Reset") { _, _ -> News.setTopics(this, News.defaultTopics); Thread { News.refresh(this, force = true); main.post { if (glanceShown) refreshGlance(false) } }.start() }
+            .setNegativeButton("Cancel", null).create()
+        d.window?.setBackgroundDrawable(Ui.glass(this, 26f, 0xFA))
+        d.show()
     }
 
     private fun askIcsLink() {
