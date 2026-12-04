@@ -55,6 +55,16 @@ class Prefs(context: Context) {
         get() = p.getString("engine", "google") ?: "google"
         set(v) = p.edit().putString("engine", v).apply()
 
+    /** Firefox's "Strict" tracking protection: blocks more, occasionally breaks a site. */
+    var strictTracking: Boolean
+        get() = p.getBoolean("strict_tracking", false)
+        set(v) = p.edit().putBoolean("strict_tracking", v).apply()
+
+    /** Global Privacy Control: tells sites not to sell or share your data. */
+    var gpc: Boolean
+        get() = p.getBoolean("gpc", true)
+        set(v) = p.edit().putBoolean("gpc", v).apply()
+
     var adBlock: Boolean
         get() = p.getBoolean("adblock", true)
         set(v) = p.edit().putBoolean("adblock", v).apply()
@@ -117,10 +127,21 @@ class Prefs(context: Context) {
 
     fun searchUrl(q: String): String {
         val e = Uri.encode(q)
-        return if (engine == "bing") "https://www.bing.com/search?q=$e" else "https://www.google.com/search?q=$e"
+        return when (engine) {
+            "bing" -> "https://www.bing.com/search?q=$e"
+            "ddg" -> "https://duckduckgo.com/?q=$e"
+            "startpage" -> "https://www.startpage.com/do/search?q=$e"
+            else -> "https://www.google.com/search?q=$e"
+        }
     }
 
-    val engineName get() = if (engine == "bing") "Bing" else "Google"
+    val engineName get() = engineNames[engine] ?: "Google"
+    val engineLetter get() = when (engine) { "bing" -> "B"; "ddg" -> "D"; "startpage" -> "S"; else -> "G" }
+    fun nextEngine(): String { val k = engineNames.keys.toList(); return k[(k.indexOf(engine) + 1) % k.size] }
+
+    companion object {
+        val engineNames = linkedMapOf("google" to "Google", "bing" to "Bing", "ddg" to "DuckDuckGo", "startpage" to "Startpage")
+    }
 }
 
 /** Turns what was typed into a URL, or a search. */

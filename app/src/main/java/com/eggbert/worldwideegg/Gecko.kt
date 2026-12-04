@@ -30,9 +30,11 @@ object Gecko {
 
     fun runtime(c: Context): GeckoRuntime {
         rt?.let { return it }
+        val strict = Prefs(c).strictTracking
         val blocking = ContentBlocking.Settings.Builder()
-            .antiTracking(ContentBlocking.AntiTracking.DEFAULT or ContentBlocking.AntiTracking.STP or ContentBlocking.AntiTracking.CRYPTOMINING or ContentBlocking.AntiTracking.FINGERPRINTING)
-            .enhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.DEFAULT)
+            .antiTracking(antiTracking(strict))
+            .enhancedTrackingProtectionLevel(if (strict) ContentBlocking.EtpLevel.STRICT else ContentBlocking.EtpLevel.DEFAULT)
+            .strictSocialTrackingProtection(strict)
             .cookieBehavior(ContentBlocking.CookieBehavior.ACCEPT_FIRST_PARTY_AND_ISOLATE_OTHERS)
             .safeBrowsing(ContentBlocking.SafeBrowsing.DEFAULT)
             .build()
@@ -41,6 +43,7 @@ object Gecko {
             .consoleOutput(false)
             .aboutConfigEnabled(true)
             .loginAutofillEnabled(true)
+            .globalPrivacyControlEnabled(Prefs(c).gpc)
             .preferredColorScheme(colorScheme(c))
             .fontSizeFactor(Prefs(c).textSize / 100f)
             .build()
@@ -59,6 +62,20 @@ object Gecko {
             ): GeckoResult<org.mozilla.geckoview.AllowOrDeny> = GeckoResult.allow()
         }
         return r
+    }
+
+    private fun antiTracking(strict: Boolean): Int =
+        (if (strict) ContentBlocking.AntiTracking.STRICT else ContentBlocking.AntiTracking.DEFAULT) or
+            ContentBlocking.AntiTracking.STP or ContentBlocking.AntiTracking.CRYPTOMINING or ContentBlocking.AntiTracking.FINGERPRINTING
+
+    /** Applies the privacy settings to the running engine. */
+    fun applyPrivacy(c: Context) {
+        val p = Prefs(c)
+        val s = runtime(c).settings
+        s.contentBlocking.setAntiTracking(antiTracking(p.strictTracking))
+        s.contentBlocking.setEnhancedTrackingProtectionLevel(if (p.strictTracking) ContentBlocking.EtpLevel.STRICT else ContentBlocking.EtpLevel.DEFAULT)
+        s.contentBlocking.setStrictSocialTrackingProtection(p.strictTracking)
+        s.setGlobalPrivacyControl(p.gpc)
     }
 
     fun syncAdBlock(c: Context) = syncExtensions(c)
@@ -107,6 +124,8 @@ class Tab(var url: String, var title: String = "", var lastUsed: Long = System.c
     var thumb: android.graphics.Bitmap? = null
     var private = false
     var secure = true
+    /** Tracker sites blocked on the current page. */
+    val blocked = HashSet<String>()
 
     val label get() = (if (private) "Private · " else "") + title.ifBlank { if (url.isBlank()) "New tab" else host(url) }
 

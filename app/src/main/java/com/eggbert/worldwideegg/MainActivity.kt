@@ -42,6 +42,7 @@ import android.window.OnBackInvokedDispatcher
 import org.json.JSONArray
 import org.json.JSONObject
 import org.mozilla.geckoview.AllowOrDeny
+import org.mozilla.geckoview.ContentBlocking
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoSession
@@ -480,7 +481,7 @@ class MainActivity : Activity() {
         }
         starBtn.text = if (t != null && bookmarks.contains(t.url)) "★" else "☆"
         starBtn.setTextColor(if (starBtn.text == "★") Ui.LABEL else Ui.TEXT)
-        engineChip.text = if (prefs.engine == "bing") "B" else "G"
+        engineChip.text = prefs.engineLetter
         val p = t?.progress ?: 100
         if (p in 1..99) {
             progress.animate().alpha(1f).scaleX(p / 100f).setDuration(200).start()
@@ -577,7 +578,7 @@ class MainActivity : Activity() {
     }
 
     private fun toggleEngine() {
-        prefs.engine = if (prefs.engine == "bing") "google" else "bing"
+        prefs.engine = prefs.nextEngine()
         root.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         engineChip.animate().rotationY(180f).setDuration(220).withEndAction {
             engineChip.rotationY = 0f; refreshBar()
@@ -774,6 +775,27 @@ class MainActivity : Activity() {
         refreshTabPill(); saveTabsSoon()
     }
 
+    /** DuckDuckGo-style fire button: closes every tab and wipes history, cookies and site data. */
+    private fun confirmFire() {
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("🔥 Burn everything?")
+            .setMessage("Closes all ${tabs.size} tabs and clears history, cookies, site data and cache. You'll be signed out of websites.\n\nBookmarks, parked tabs, autofill and your settings stay.")
+            .setPositiveButton("Burn") { _, _ -> fire() }
+            .setNegativeButton("Cancel", null).show()
+    }
+
+    private fun fire() {
+        root.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        gecko.releaseSession()
+        tabs.forEach { t -> t.session?.close(); t.session = null; t.thumb = null }
+        tabs.clear(); active = null
+        history.items.clear(); history.save()
+        thumbDir.listFiles()?.forEach { it.delete() }
+        runtime.storageController.clearData(StorageController.ClearFlags.ALL)
+        newTab("", select = true)
+        saveTabs()
+        toast("🔥 All clear")
+    }
+
     private fun unpark(p: Page) {
         parked.remove(p.url)
         newTab(p.url, select = true).title = p.title
@@ -873,6 +895,7 @@ class MainActivity : Activity() {
 
         s.progressDelegate = object : GeckoSession.ProgressDelegate {
             override fun onPageStart(session: GeckoSession, url: String) {
+                t.blocked.clear()
                 t.progress = 5; if (t === active) { refreshBar(); setMinimized(false) }
             }
             override fun onProgressChange(session: GeckoSession, p: Int) { t.progress = p; if (t === active) refreshBar() }
@@ -892,6 +915,13 @@ class MainActivity : Activity() {
             override fun onSessionStateChange(session: GeckoSession, sessionState: GeckoSession.SessionState) {
                 t.stateJson = sessionState.toString()
                 saveTabsSoon()
+            }
+        }
+
+        s.contentBlockingDelegate = object : ContentBlocking.Delegate {
+            override fun onContentBlocked(session: GeckoSession, event: ContentBlocking.BlockEvent) {
+                if (event.antiTrackingCategory == 0) return
+                t.blocked += host(event.uri)
             }
         }
 
@@ -1343,6 +1373,7 @@ class MainActivity : Activity() {
             }
             acts += Triple("＋", "New tab") { closeSheet(); newTab("", select = true); Unit }
             acts += Triple("🕶", "Private") { closeSheet(); newTab("", select = true, private = true); toast("Private tab · not saved to history"); Unit }
+            acts += Triple("🔥", "Fire") { closeSheet(); confirmFire() }
             acts += Triple("⧉", "Tabs") { showTabs() }
             acts += Triple("★", "Bookmarks") { showBookmarks() }
             acts += Triple("↺", "History") { showHistory() }
@@ -1380,9 +1411,18 @@ class MainActivity : Activity() {
                 list.addView(r)
             }
 
+            if (page) {
+                val n = t!!.blocked.size
+                list.addView(Ui.text(this, if (n == 0) "🛡  No trackers caught on this page" else "🛡  Blocked $n tracker${if (n == 1) "" else "s"} on this page", 14f, bold = n > 0).apply {
+                    setPadding(dp(14), dp(10), dp(14), dp(4))
+                    if (n > 0) { isClickable = true; setOnClickListener { toast(t.blocked.sorted().take(12).joinToString(", ") + if (n > 12) "…" else "") } }
+                })
+                list.addView(Ui.text(this, "Counts Firefox's tracking protection. uBlock Origin blocks more on top.", 12f, color = Ui.SOFT).apply { setPadding(dp(14), 0, dp(14), dp(6)) })
+            }
+
             // settings that change right here
             section(list, "SEARCH")
-            list.addView(chips(listOf("google" to "Google", "bing" to "Bing"), prefs.engine) {
+            list.addView(chips(Prefs.engineNames.toList(), prefs.engine) {
                 prefs.engine = it; refreshBar(); refreshHome(); showMenu(false)
             })
             section(list, "DARK MODE")
@@ -1394,6 +1434,15 @@ class MainActivity : Activity() {
             section(list, "AD & TRACKER BLOCKER")
             list.addView(chips(listOf("on" to "On · uBlock Origin", "off" to "Off"), if (prefs.adBlock) "on" else "off") {
                 prefs.adBlock = it == "on"; Gecko.syncAdBlock(this); showMenu(false)
+            })
+            section(list, "TRACKING PROTECTION")
+            list.addView(chips(listOf("standard" to "Standard", "strict" to "Strict · blocks more"), if (prefs.strictTracking) "strict" else "standard") {
+                prefs.strictTracking = it == "strict"; Gecko.applyPrivacy(this)
+                toast(if (prefs.strictTracking) "Strict on · if a site breaks, switch back to Standard" else "Standard tracking protection"); showMenu(false)
+            })
+            section(list, "GLOBAL PRIVACY CONTROL · ASK SITES NOT TO SELL YOUR DATA")
+            list.addView(chips(listOf("on" to "On", "off" to "Off"), if (prefs.gpc) "on" else "off") {
+                prefs.gpc = it == "on"; Gecko.applyPrivacy(this); showMenu(false)
             })
             section(list, "AUTO-PARK UNUSED TABS")
             list.addView(chips(listOf("3" to "3 days", "7" to "7 days", "14" to "14 days", "30" to "30 days", "0" to "Never"),
