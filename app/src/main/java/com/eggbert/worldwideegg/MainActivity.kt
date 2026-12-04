@@ -70,7 +70,13 @@ class MainActivity : Activity() {
     private lateinit var history: PageList
     private lateinit var parked: PageList
 
-    private val tabs = ArrayList<Tab>()
+    private val normalTabs = ArrayList<Tab>()
+    private val privacyTabs = ArrayList<Tab>()
+    /** The set of tabs on screen: normal tabs, or Privacy mode's tabs while it's unlocked. */
+    private var tabs = normalTabs
+    private var privacyMode = false
+    private var normalActive: Tab? = null
+    private var privacyActive: Tab? = null
     private var active: Tab? = null
 
     // views
@@ -180,7 +186,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         if (!started) return
-        autoPark()
+        if (!privacyMode) autoPark()
         refreshTabPill()
         if (glanceShown) refreshGlance(fetch = false)
         Thread {
@@ -191,7 +197,13 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
-        if (started) saveTabs()
+        if (started) { saveTabs(); if (privacyMode) savePrivacyTabs() }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // leaving the app locks Privacy mode again
+        if (started && privacyMode) exitPrivacy(locked = true)
     }
 
     override fun onDestroy() {
@@ -476,7 +488,7 @@ class MainActivity : Activity() {
             urlField.setText(if (t == null || t.url.isBlank()) "" else host(t.url))
         }
         barMini.text = when {
-            t == null || t.url.isBlank() -> if (t?.private == true) "Private · New tab" else "New tab"
+            t == null || t.url.isBlank() -> if (t?.private == true) "Privacy · New tab" else "New tab"
             else -> (if (t.private) "🕶 " else "") + (if (t.url.startsWith("https") && t.secure) "🔒 " else if (t.url.startsWith("http:")) "⚠ " else "") + host(t.url)
         }
         starBtn.text = if (t != null && bookmarks.contains(t.url)) "★" else "☆"
@@ -684,7 +696,7 @@ class MainActivity : Activity() {
 
     // ============================================================ tabs
 
-    private fun newTab(url: String, select: Boolean, after: Tab? = active, private: Boolean = false): Tab {
+    private fun newTab(url: String, select: Boolean, after: Tab? = active, private: Boolean = privacyMode): Tab {
         val t = Tab(url)
         t.private = private
         val idx = after?.let { tabs.indexOf(it) + 1 } ?: tabs.size
@@ -763,7 +775,7 @@ class MainActivity : Activity() {
     private fun closeTab(t: Tab, park: Boolean = false) {
         val i = tabs.indexOf(t)
         if (i < 0) return
-        if (park && t.url.isNotBlank()) parked.addFront(Page(t.url, t.title))
+        if (park && t.url.isNotBlank() && !t.private) parked.addFront(Page(t.url, t.title))
         tabs.removeAt(i)
         if (gecko.session === t.session) gecko.releaseSession()
         t.session?.close(); t.session = null
@@ -778,7 +790,7 @@ class MainActivity : Activity() {
     /** DuckDuckGo-style fire button: closes every tab and wipes history, cookies and site data. */
     private fun confirmFire() {
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("🔥 Burn everything?")
-            .setMessage("Closes all ${tabs.size} tabs and clears history, cookies, site data and cache. You'll be signed out of websites.\n\nBookmarks, parked tabs, autofill and your settings stay.")
+            .setMessage("Closes all ${tabs.size} tabs and clears history, cookies, site data and cache. You'll be signed out of websites.\n\nPrivacy mode's saved tabs are burned too. Bookmarks, parked tabs, autofill and your settings stay.")
             .setPositiveButton("Burn") { _, _ -> fire() }
             .setNegativeButton("Cancel", null).show()
     }
@@ -786,8 +798,10 @@ class MainActivity : Activity() {
     private fun fire() {
         root.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         gecko.releaseSession()
-        tabs.forEach { t -> t.session?.close(); t.session = null; t.thumb = null }
-        tabs.clear(); active = null
+        (normalTabs + privacyTabs).forEach { t -> t.session?.close(); t.session = null; t.thumb = null }
+        normalTabs.clear(); privacyTabs.clear(); privacyFile.delete()
+        if (privacyMode) { privacyMode = false; window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE) }
+        tabs = normalTabs; active = null; normalActive = null; privacyActive = null
         history.items.clear(); history.save()
         thumbDir.listFiles()?.forEach { it.delete() }
         runtime.storageController.clearData(StorageController.ClearFlags.ALL)
@@ -819,12 +833,101 @@ class MainActivity : Activity() {
     private fun saveTabs() {
         try {
             val a = JSONArray()
-            tabs.filter { !it.private }.forEach { t ->
+            val act = if (privacyMode) normalActive else active
+            normalTabs.filter { !it.private }.forEach { t ->
                 a.put(JSONObject().put("u", t.url).put("t", t.title).put("ts", t.lastUsed).put("d", t.desktop)
-                    .put("s", t.stateJson ?: JSONObject.NULL).put("a", t === active))
+                    .put("s", t.stateJson ?: JSONObject.NULL).put("a", t === act))
             }
             tabsFile.writeText(a.toString())
         } catch (_: Exception) { }
+        if (privacyMode) savePrivacyTabs()
+    }
+
+    // ---- Privacy mode: a locked, encrypted set of private tabs
+    private val privacyFile get() = File(filesDir, "privacy.bin")
+
+    private fun savePrivacyTabs() {
+        try {
+            val a = JSONArray()
+            val act = if (privacyMode) active else privacyActive
+            privacyTabs.forEach { t ->
+                a.put(JSONObject().put("u", t.url).put("t", t.title).put("ts", t.lastUsed).put("d", t.desktop)
+                    .put("s", t.stateJson ?: JSONObject.NULL).put("a", t === act))
+            }
+            Vault.write(privacyFile, a.toString())
+        } catch (_: Exception) { }
+    }
+
+    private fun loadPrivacyTabs() {
+        privacyTabs.clear(); privacyActive = null
+        val text = if (privacyFile.exists()) Vault.read(privacyFile) else null
+        try {
+            val a = JSONArray(text ?: return)
+            for (i in 0 until a.length()) {
+                val o = a.getJSONObject(i)
+                val t = Tab(o.optString("u"), o.optString("t"), o.optLong("ts"))
+                t.private = true
+                t.desktop = o.optBoolean("d")
+                t.stateJson = if (o.isNull("s")) null else o.optString("s")
+                privacyTabs += t
+                if (o.optBoolean("a")) privacyActive = t
+            }
+        } catch (_: Exception) { }
+    }
+
+    private fun togglePrivacy() { if (privacyMode) exitPrivacy(locked = false) else unlockPrivacy { enterPrivacy() } }
+
+    private fun unlockPrivacy(onOk: () -> Unit) {
+        val auth = android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_WEAK or
+            android.hardware.biometrics.BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        val bm = getSystemService(android.hardware.biometrics.BiometricManager::class.java)
+        if (bm.canAuthenticate(auth) != android.hardware.biometrics.BiometricManager.BIOMETRIC_SUCCESS) {
+            toast("Set up a fingerprint, face or screen lock to use Privacy mode"); return
+        }
+        android.hardware.biometrics.BiometricPrompt.Builder(this)
+            .setTitle("🕶 Privacy mode")
+            .setSubtitle("Unlock your private tabs")
+            .setAllowedAuthenticators(auth)
+            .build()
+            .authenticate(android.os.CancellationSignal(), mainExecutor, object : android.hardware.biometrics.BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: android.hardware.biometrics.BiometricPrompt.AuthenticationResult?) { onOk() }
+            })
+    }
+
+    private fun enterPrivacy() {
+        if (privacyMode) return
+        closeSheet(animate = false); if (grid != null) closeGrid(null)
+        capture {
+            normalActive = active
+            gecko.releaseSession()
+            loadPrivacyTabs()
+            privacyMode = true
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+            tabs = privacyTabs
+            active = null
+            if (tabs.isEmpty()) newTab("", select = true) else select(privacyActive ?: tabs.maxByOrNull { it.lastUsed }!!)
+            toast("🕶 Privacy mode · locks when you leave the app")
+        }
+    }
+
+    private fun exitPrivacy(locked: Boolean) {
+        if (!privacyMode) return
+        privacyActive = active
+        savePrivacyTabs()
+        if (sheet != null) closeSheet(animate = false)
+        if (grid != null) closeGrid(null)
+        gecko.releaseSession()
+        // closing every private session also wipes Privacy mode's cookies
+        privacyTabs.forEach { t -> t.session?.close(); t.session = null; t.thumb = null }
+        privacyTabs.clear(); privacyActive = null
+        privacyMode = false
+        window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        tabs = normalTabs
+        active = null
+        val back = normalActive?.takeIf { it in tabs } ?: tabs.maxByOrNull { it.lastUsed }
+        normalActive = null
+        if (back != null) select(back) else newTab("", select = true)
+        if (!locked) toast("Privacy mode locked")
     }
 
     private fun restoreTabs() {
@@ -1120,7 +1223,7 @@ class MainActivity : Activity() {
                     val h = (bmp.height * w.toFloat() / bmp.width).toInt().coerceAtLeast(1)
                     val small = android.graphics.Bitmap.createScaledBitmap(bmp, w, h, true)
                     t.thumb = small
-                    Thread { try { thumbFile(t).outputStream().use { small.compress(android.graphics.Bitmap.CompressFormat.WEBP_LOSSY, 70, it) } } catch (_: Exception) { } }.start()
+                    if (!t.private) Thread { try { thumbFile(t).outputStream().use { small.compress(android.graphics.Bitmap.CompressFormat.WEBP_LOSSY, 70, it) } } catch (_: Exception) { } }.start()
                 }
                 main.post { finish() }
             }, { main.post { finish() } })
@@ -1155,8 +1258,11 @@ class MainActivity : Activity() {
 
         val overlay = FrameLayout(this).apply { setBackgroundColor(Ui.theme.bg); alpha = 0f; isClickable = true }
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(gap, statusInset + dp(12), gap, navInset + dp(100)) }
-        col.addView(Ui.text(this, "${tabs.size} tab${if (tabs.size == 1) "" else "s"}", 20f, bold = true).apply { setPadding(dp(4), 0, 0, dp(4)) })
-        col.addView(Ui.text(this, "Tap to open · swipe sideways to park · × to close", 12.5f, color = Ui.SOFT).apply { setPadding(dp(4), 0, 0, dp(12)) })
+        col.addView(Ui.text(this, (if (privacyMode) "🕶 Privacy mode · " else "") + "${tabs.size} tab${if (tabs.size == 1) "" else "s"}", 20f, bold = true).apply {
+            setPadding(dp(4), 0, 0, dp(4))
+            if (privacyMode) { isClickable = true; setOnClickListener { exitPrivacy(locked = false) } }
+        })
+        col.addView(Ui.text(this, if (privacyMode) "Tap the title to lock · × to close" else "Tap to open · swipe sideways to park · × to close", 12.5f, color = Ui.SOFT).apply { setPadding(dp(4), 0, 0, dp(12)) })
 
         val cardViews = HashMap<Long, View>()
         tabs.chunked(cols).forEach { chunk ->
@@ -1372,7 +1478,7 @@ class MainActivity : Activity() {
                 acts += Triple("⟳", "Reload") { closeSheet(); t!!.session?.reload(); Unit }
             }
             acts += Triple("＋", "New tab") { closeSheet(); newTab("", select = true); Unit }
-            acts += Triple("🕶", "Private") { closeSheet(); newTab("", select = true, private = true); toast("Private tab · not saved to history"); Unit }
+            acts += Triple("🕶", if (privacyMode) "Lock privacy" else "Privacy") { closeSheet(); togglePrivacy() }
             acts += Triple("🔥", "Fire") { closeSheet(); confirmFire() }
             acts += Triple("⧉", "Tabs") { showTabs() }
             acts += Triple("★", "Bookmarks") { showBookmarks() }
