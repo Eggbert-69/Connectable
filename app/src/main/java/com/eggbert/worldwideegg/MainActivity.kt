@@ -157,6 +157,7 @@ class MainActivity : Activity() {
             if (tabs.isEmpty()) newTab("", select = true) else select(active ?: tabs.first())
         }
         main.postDelayed({ Gecko.syncAdBlock(this) }, 1500)
+        Autofill.onFocus = { s, kind -> if (kind != null) autofillFocus(s) else autofillBlur(s) }
 
         onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT) { handleBack() }
         started = true
@@ -375,6 +376,10 @@ class MainActivity : Activity() {
             statusInset = bars.top
             bottomInset = maxOf(bars.bottom, ime.bottom)
             navInset = bars.bottom
+            // autofill strip rides on top of the keyboard, and goes away with it
+            if (lastIme > 0 && ime.bottom == 0) hideFillStrip()
+            else if (fillStrip != null && ime.bottom != lastIme) main.post { if (fillStrip != null) showFillStrip(animate = false) }
+            lastIme = ime.bottom
             home.setPadding(0, statusInset + dp(24), 0, navInset + dp(96))
             (gecko.layoutParams as FrameLayout.LayoutParams).topMargin = if (fullscreen) 0 else statusInset
             (progress.layoutParams as FrameLayout.LayoutParams).topMargin = statusInset
@@ -700,6 +705,7 @@ class MainActivity : Activity() {
 
     private fun select(t: Tab) {
         if (active !== t && grid == null) capture()
+        if (active !== t) hideFillStrip()
         val prev = active
         active = t
         t.lastUsed = System.currentTimeMillis()
@@ -817,6 +823,7 @@ class MainActivity : Activity() {
 
     private fun attach(t: Tab, s: GeckoSession) {
         s.promptDelegate = prompts
+        Autofill.attach(s)
         s.permissionDelegate = prompts
 
         s.navigationDelegate = object : GeckoSession.NavigationDelegate {
@@ -1347,6 +1354,7 @@ class MainActivity : Activity() {
                 acts += Triple("⌂", "Home screen") { closeSheet(); addShortcut(t) }
                 acts += Triple("⎙", "Save PDF") { closeSheet(); savePdf(t) }
             }
+            acts += Triple("✨", "Autofill") { showAutofill() }
             acts += Triple("⇩", "Downloads") {
                 closeSheet()
                 try { startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Exception) { toast("No downloads app found") }
@@ -1415,6 +1423,10 @@ class MainActivity : Activity() {
             section(list, "THEME")
             list.addView(themePicker())
 
+            section(list, "AUTOFILL · NAME, EMAIL, ADDRESS")
+            list.addView(chips(listOf("on" to "On", "off" to "Off", "edit" to "✨ My info (${Autofill.load().size})"), if (Autofill.enabled) "on" else "off") {
+                if (it == "edit") showAutofill() else { Autofill.enabled = it == "on"; if (it == "off") hideFillStrip(); showMenu(false) }
+            })
             section(list, "MORE")
             list.addView(chips(listOf("default" to "★ Make default browser", "import" to "⇩ Import", "clear" to "⌫ Clear site data", "update" to "⬆ Updates · b${Updater.installedBuild(this)}"), "") {
                 when (it) {
@@ -2372,6 +2384,207 @@ class MainActivity : Activity() {
             }
             .setNeutralButton("Reset") { _, _ -> News.setTopics(this, News.defaultTopics); Thread { News.refresh(this, force = true); main.post { if (glanceShown) refreshGlance(false) } }.start() }
             .setNegativeButton("Cancel", null).create()
+        d.window?.setBackgroundDrawable(Ui.glass(this, 26f, 0xFA))
+        d.show()
+    }
+
+    // ============================================================ autofill (My info)
+
+    private var fillStrip: View? = null
+    private var fillSession: GeckoSession? = null
+    private var geckoFill: Triple<GeckoSession, GeckoSession.PromptDelegate.AutocompleteRequest<org.mozilla.geckoview.Autocomplete.AddressSelectOption>,
+        GeckoResult<GeckoSession.PromptDelegate.PromptResponse>>? = null
+    private var fillMutedFor: String? = null
+    private var lastIme = 0
+    private val hideFillLater = Runnable { fillSession = null; if (geckoFill == null) hideFillStrip() }
+
+    /** A name / email / address box on the page got focus. */
+    private fun autofillFocus(s: GeckoSession) {
+        if (s !== active?.session || !Autofill.enabled) return
+        if (fillMutedFor != null && fillMutedFor == host(currentUrl())) return
+        main.removeCallbacks(hideFillLater)
+        fillSession = s
+        showFillStrip()
+    }
+
+    private fun autofillBlur(s: GeckoSession) {
+        if (s !== fillSession) return
+        main.removeCallbacks(hideFillLater)
+        main.postDelayed(hideFillLater, 350)
+    }
+
+    /** Gecko's own form detection wants a profile picked. */
+    fun autofillGecko(s: GeckoSession,
+                      req: GeckoSession.PromptDelegate.AutocompleteRequest<org.mozilla.geckoview.Autocomplete.AddressSelectOption>,
+                      r: GeckoResult<GeckoSession.PromptDelegate.PromptResponse>) {
+        geckoFill?.let { (_, q, res) -> try { res.complete(q.dismiss()) } catch (_: Exception) { } }
+        geckoFill = Triple(s, req, r)
+        if (s !== active?.session || (fillMutedFor != null && fillMutedFor == host(currentUrl()))) { dropGeckoFill(); return }
+        main.removeCallbacks(hideFillLater)
+        showFillStrip()
+    }
+
+    fun autofillGeckoGone(req: GeckoSession.PromptDelegate.AutocompleteRequest<*>) {
+        if (geckoFill?.second !== req) return
+        geckoFill = null
+        if (fillSession == null) hideFillStrip()
+    }
+
+    private fun dropGeckoFill() {
+        val g = geckoFill ?: return
+        geckoFill = null
+        try { g.third.complete(g.second.dismiss()) } catch (_: Exception) { }
+    }
+
+    private fun hideFillStrip() {
+        main.removeCallbacks(hideFillLater)
+        dropGeckoFill()
+        fillSession = null
+        val v = fillStrip ?: return
+        fillStrip = null
+        v.animate().alpha(0f).translationY(dp(12).toFloat()).setDuration(140).withEndAction { root.removeView(v) }.start()
+    }
+
+    private fun showFillStrip(animate: Boolean = true) {
+        val profiles = Autofill.profiles().filter { !it.isEmpty }
+        fillStrip?.let { root.removeView(it) }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), dp(5), dp(6), dp(5))
+        }
+        fun chip(label: String, strong: Boolean, onTap: () -> Unit) = Ui.text(this, label, 14f, bold = strong).apply {
+            background = if (strong) Ui.selectedChip(this@MainActivity) else Ui.chip(this@MainActivity)
+            setPadding(dp(14), dp(9), dp(14), dp(9)); maxLines = 1
+            layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(6) }
+            setOnClickListener { performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK); onTap() }
+            Ui.squish(this)
+        }
+        if (profiles.isEmpty()) {
+            row.addView(chip("✨ Set up autofill", true) { hideFillStrip(); editProfile(null) })
+        } else {
+            profiles.take(4).forEachIndexed { i, p ->
+                val label = if (profiles.size == 1) "✨ Fill my info" else "✨ ${p.label}"
+                row.addView(chip(label, i == 0) { doFill(p) })
+            }
+            row.addView(chip("✎", false) { hideFillStrip(); showAutofill() })
+        }
+        row.addView(chip("×", false) { fillMutedFor = host(currentUrl()); hideFillStrip() })
+        val strip = android.widget.HorizontalScrollView(this).apply {
+            addView(row); isHorizontalScrollBarEnabled = false
+            background = Ui.glass(this@MainActivity, 24f, 0xF4)
+            elevation = dp(12).toFloat()
+            if (animate) { alpha = 0f; translationY = dp(12).toFloat() }
+        }
+        val barH = if (barHolder.visibility == View.VISIBLE) (barHolder.layoutParams as FrameLayout.LayoutParams).height.coerceAtLeast(0) else 0
+        root.addView(strip, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+            bottomMargin = bottomInset + dp(10) + barH + dp(8)
+            leftMargin = dp(10); rightMargin = dp(10)
+        })
+        if (animate) strip.animate().alpha(1f).translationY(0f).setDuration(220).setInterpolator(Ui.softBounce).start()
+        fillStrip = strip
+    }
+
+    private fun doFill(p: Autofill.Profile) {
+        val s = fillSession ?: geckoFill?.first ?: active?.session
+        val g = geckoFill
+        val opt = g?.second?.options?.firstOrNull { it.value.guid == p.id }
+        if (g != null && opt != null) {
+            geckoFill = null
+            try { g.third.complete(g.second.confirm(opt)) } catch (_: Exception) { }
+        }
+        hideFillStrip()
+        if (s == null) return
+        // Gecko handles full address forms; the page filler catches what it skips (short sign-ups etc.)
+        main.postDelayed({
+            Autofill.fill(s, p) { n -> main.post { if (n > 0) toast("Filled $n box${if (n == 1) "" else "es"}") else if (opt == null) toast("Nothing here to fill") } }
+        }, if (opt != null) 200 else 0)
+    }
+
+    /** The list of saved profiles. */
+    private fun showAutofill() {
+        showSheet("✨ My info", action = "＋ Add" to { editProfile(null) }) { list ->
+            val profiles = Autofill.profiles()
+            if (profiles.isEmpty()) {
+                list.addView(Ui.text(this, "Save your name, email, phone and address once. When you tap into a form, a ✨ Fill my info button pops up above the keyboard.", 14f, color = Ui.SOFT).apply {
+                    setPadding(dp(14), dp(6), dp(14), dp(10))
+                })
+                list.addView(chips(listOf("add" to "＋ Add my info"), "add") { editProfile(null) })
+                return@showSheet
+            }
+            profiles.forEach { p ->
+                val r = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = Ui.chip(this@MainActivity, radiusDp = 20f)
+                    setPadding(dp(16), dp(12), dp(16), dp(12)); isClickable = true
+                    layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(6), dp(4), dp(6), dp(4)) }
+                    setOnClickListener { editProfile(p) }
+                }
+                r.addView(Ui.text(this, p.label, 16f, bold = true))
+                if (p.summary.isNotBlank()) r.addView(Ui.text(this, p.summary, 13f, color = Ui.SOFT).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END })
+                Ui.squish(r)
+                list.addView(r)
+            }
+            list.addView(Ui.text(this, "Kept only on this phone. Sites you send an address to can offer to save it here too.", 12.5f, color = Ui.SOFT).apply {
+                setPadding(dp(14), dp(10), dp(14), dp(4))
+            })
+        }
+    }
+
+    private fun editProfile(existing: Autofill.Profile?) {
+        val p = existing?.copy() ?: Autofill.Profile()
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(4), dp(20), 0) }
+        fun field(hint: String, value: String, type: Int, half: LinearLayout? = null): EditText {
+            val e = EditText(this).apply {
+                this.hint = hint; setText(value); isSingleLine = true
+                inputType = type; imeOptions = EditorInfo.IME_ACTION_NEXT
+            }
+            if (half != null) half.addView(e, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)) else box.addView(e)
+            return e
+        }
+        fun pair(): LinearLayout = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }.also { box.addView(it) }
+        val words = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS
+        val names = pair()
+        val first = field("First name", p.first, words or InputType.TYPE_TEXT_VARIATION_PERSON_NAME, names)
+        val last = field("Last name", p.last, words or InputType.TYPE_TEXT_VARIATION_PERSON_NAME, names)
+        val email = field("Email", p.email, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS)
+        val phone = field("Phone", p.phone, InputType.TYPE_CLASS_PHONE)
+        val street = field("Street address", p.street, words or InputType.TYPE_TEXT_VARIATION_POSTAL_ADDRESS)
+        val apt = field("Apt, suite, unit (optional)", p.apt, words)
+        val cityRow = pair()
+        val city = field("City", p.city, words, cityRow)
+        val state = field("State", p.state, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS, cityRow)
+        (state.layoutParams as LinearLayout.LayoutParams).weight = 0.45f
+        val zipRow = pair()
+        val zip = field("ZIP", p.zip, InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED, zipRow)
+        val country = field("Country", p.country, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS, zipRow)
+        val org = field("Company (optional)", p.org, words)
+        org.imeOptions = EditorInfo.IME_ACTION_DONE
+        zip.keyListener = android.text.method.DigitsKeyListener.getInstance("0123456789-")
+
+        val b = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(if (existing == null) "Add my info" else "Edit info")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Save") { _, _ ->
+                p.first = first.text.toString().trim(); p.last = last.text.toString().trim()
+                p.email = email.text.toString().trim(); p.phone = phone.text.toString().trim()
+                p.street = street.text.toString().trim(); p.apt = apt.text.toString().trim()
+                p.city = city.text.toString().trim(); p.state = state.text.toString().trim().let { if (it.length == 2) it.uppercase() else it }
+                p.zip = zip.text.toString().trim(); p.country = country.text.toString().trim().ifBlank { "US" }.uppercase()
+                p.org = org.text.toString().trim()
+                if (p.isEmpty) { toast("Nothing to save"); return@setPositiveButton }
+                if (existing == null && Autofill.load().isEmpty()) p.lastUsed = System.currentTimeMillis()
+                Autofill.upsert(p)
+                fillMutedFor = null
+                toast("Saved · tap into any form to fill it")
+                if (sheet != null) showAutofill()
+            }
+            .setNegativeButton("Cancel", null)
+        if (existing != null) b.setNeutralButton("Delete") { _, _ ->
+            AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Delete ${existing.label}?")
+                .setPositiveButton("Delete") { _, _ -> Autofill.delete(existing.id); if (sheet != null) showAutofill() }
+                .setNegativeButton("Cancel", null).create().apply { window?.setBackgroundDrawable(Ui.glass(this@MainActivity, 26f, 0xFA)) }.show()
+        }
+        val d = b.create()
         d.window?.setBackgroundDrawable(Ui.glass(this, 26f, 0xFA))
         d.show()
     }

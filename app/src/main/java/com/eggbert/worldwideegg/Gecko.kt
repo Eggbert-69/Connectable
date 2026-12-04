@@ -46,6 +46,8 @@ object Gecko {
             .build()
         val r = GeckoRuntime.create(c.applicationContext, settings)
         rt = r
+        Autofill.init(c)
+        Autofill.install(r)
         r.webExtensionController.promptDelegate = object : WebExtensionController.PromptDelegate {
             override fun onInstallPromptRequest(
                 extension: WebExtension, permissions: Array<out String>, origins: Array<out String>, dataCollection: Array<out String>,

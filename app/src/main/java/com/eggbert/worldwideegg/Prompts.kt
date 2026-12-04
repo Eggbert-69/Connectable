@@ -8,6 +8,7 @@ import android.text.InputType
 import android.widget.EditText
 import android.widget.LinearLayout
 import org.mozilla.geckoview.AllowOrDeny
+import org.mozilla.geckoview.Autocomplete
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSession.PermissionDelegate
@@ -104,6 +105,43 @@ class Prompts(private val a: MainActivity) : PromptDelegate, PermissionDelegate 
         return r
     }
 
+
+    // ---------- autofill (My info) ----------
+
+    /** Gecko found an address / checkout form: offer the saved profiles in the fill strip above the keyboard. */
+    override fun onAddressSelect(
+        session: GeckoSession, request: PromptDelegate.AutocompleteRequest<Autocomplete.AddressSelectOption>,
+    ): GeckoResult<PromptResponse> {
+        if (!Autofill.enabled || request.options.isEmpty()) return GeckoResult.fromValue(request.dismiss())
+        val r = GeckoResult<PromptResponse>()
+        request.setDelegate(object : PromptDelegate.PromptInstanceDelegate {
+            override fun onPromptDismiss(prompt: PromptDelegate.BasePrompt) { a.autofillGeckoGone(request) }
+        })
+        a.autofillGecko(session, request, r)
+        return r
+    }
+
+    /** After a form with an address is sent: ask before saving it. */
+    override fun onAddressSave(
+        session: GeckoSession, request: PromptDelegate.AutocompleteRequest<Autocomplete.AddressSaveOption>,
+    ): GeckoResult<PromptResponse> {
+        val opt = request.options.firstOrNull()
+        if (!Autofill.enabled || opt == null) return GeckoResult.fromValue(request.dismiss())
+        val v = opt.value
+        val lines = listOfNotNull(
+            v.name?.takeIf { it.isNotBlank() } ?: listOf(v.givenName, v.familyName).filter { !it.isNullOrBlank() }.joinToString(" ").ifBlank { null },
+            v.streetAddress?.replace("\n", ", ")?.takeIf { it.isNotBlank() },
+            listOf(v.addressLevel2, v.addressLevel1, v.postalCode).filter { !it.isNullOrBlank() }.joinToString(", ").ifBlank { null },
+            v.email?.takeIf { it.isNotBlank() }, v.tel?.takeIf { it.isNotBlank() },
+        )
+        val r = GeckoResult<PromptResponse>()
+        dialog().setTitle("Save for autofill?").setMessage(lines.joinToString("\n"))
+            .setPositiveButton("Save") { _, _ -> r.complete(request.confirm(opt)) }
+            .setNegativeButton("Not now") { _, _ -> r.complete(request.dismiss()) }
+            .setOnCancelListener { r.complete(request.dismiss()) }
+            .create().glass().show()
+        return r
+    }
 
     override fun onPopupPrompt(session: GeckoSession, prompt: PromptDelegate.PopupPrompt): GeckoResult<PromptResponse> =
         GeckoResult.fromValue(prompt.confirm(AllowOrDeny.ALLOW))
