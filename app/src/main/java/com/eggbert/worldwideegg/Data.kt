@@ -105,6 +105,10 @@ class Prefs(context: Context) {
         get() = p.getBoolean("suggest", true)
         set(v) = p.edit().putBoolean("suggest", v).apply()
 
+    var menuStyle: String
+        get() = p.getString("menu_style", "sheet") ?: "sheet"
+        set(v) = p.edit().putString("menu_style", v).apply()
+
     var homeBg: String
         get() = p.getString("home_bg", "glow") ?: "glow"
         set(v) = p.edit().putString("home_bg", v).apply()

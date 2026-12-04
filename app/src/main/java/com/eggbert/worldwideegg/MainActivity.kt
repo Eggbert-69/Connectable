@@ -1460,9 +1460,178 @@ class MainActivity : Activity() {
         }
     }
 
+    // ============================================================ menu styles (picked in Theme studio › Style)
+
+    /** What ⋯ opens: the full panel, the thumb arc, or the corner pop-over. */
+    private fun showMenu(animate: Boolean = true) {
+        when (prefs.menuStyle) {
+            "arc" -> showArcMenu()
+            "pop" -> showPopMenu(animate)
+            else -> showFullMenu(animate)
+        }
+    }
+
+    /** A dimmed, tap-to-close layer that counts as the open sheet (so back closes it). */
+    private fun menuLayer(dim: String, animate: Boolean = true): FrameLayout {
+        closeSheet(animate = false)
+        if (urlField.hasFocus()) hideKeyboard()
+        val scrim = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor(dim)); isClickable = true
+            setOnClickListener { closeSheet() }
+        }
+        root.addView(scrim, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        sheet = scrim
+        if (animate) { scrim.alpha = 0f; scrim.animate().alpha(1f).setDuration(160).start() }
+        return scrim
+    }
+
+    private fun arcActions(): List<Triple<String, String, () -> Unit>> {
+        val t = active?.takeIf { it.url.isNotBlank() }
+        return if (t != null) listOf(
+            Triple("←", "Back") { closeSheet(); if (t.canGoBack) t.session?.goBack() else toast("Nothing to go back to"); Unit },
+            Triple(if (bookmarks.contains(t.url)) "★" else "☆", "Bookmark") { closeSheet(); toggleBookmark(); Unit },
+            Triple("⌕", "Find") { closeSheet(); startFind(); Unit },
+            Triple("⇪", "Share") { closeSheet(); share(t.url); Unit },
+            Triple("↺", "History") { showHistory(); Unit },
+            Triple("⋯", "Everything") { showFullMenu(); Unit },
+        ) else listOf(
+            Triple("＋", "New tab") { closeSheet(); newTab("", select = true); Unit },
+            Triple("⧉", "Tabs") { showTabs(); Unit },
+            Triple("★", "Bookmarks") { showBookmarks(); Unit },
+            Triple("↺", "History") { showHistory(); Unit },
+            Triple("🕶", if (privacyMode) "Lock privacy" else "Privacy") { closeSheet(); togglePrivacy(); Unit },
+            Triple("⋯", "Everything") { showFullMenu(); Unit },
+        )
+    }
+
+    /** B · Thumb arc: round glass buttons fan out around the bar at thumb height. */
+    private fun showArcMenu() {
+        val scrim = menuLayer("#A6000000")
+        val w = root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val h = root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        val cx = w / 2f
+        val cy = h - bottomInset - dp(37).toFloat()
+        val radius = minOf(dp(150), w / 2 - dp(46)).toFloat()
+        val orb = dp(60); val cell = dp(86)
+        val acts = arcActions()
+        acts.forEachIndexed { i, (icon, label, act) ->
+            val ang = Math.toRadians(166.0 - i * (152.0 / (acts.size - 1)))
+            val x = cx + radius * Math.cos(ang).toFloat()
+            val y = cy - radius * Math.sin(ang).toFloat() - dp(18)
+            val col = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; isClickable = true
+                setOnClickListener { act() }
+            }
+            col.addView(Ui.text(this, icon, 22f, bold = true).apply {
+                gravity = Gravity.CENTER; background = Ui.glass(this@MainActivity, 30f, 0xF4); elevation = dp(6).toFloat()
+                layoutParams = LinearLayout.LayoutParams(orb, orb)
+            })
+            col.addView(Ui.text(this, label, 12f, bold = true).apply { gravity = Gravity.CENTER; maxLines = 1; setPadding(0, dp(5), 0, 0) })
+            Ui.squish(col)
+            scrim.addView(col, FrameLayout.LayoutParams(cell, WRAP_CONTENT, Gravity.TOP or Gravity.START).apply {
+                leftMargin = (x - cell / 2f).toInt(); topMargin = (y - orb / 2f).toInt()
+            })
+            col.alpha = 0f; col.scaleX = 0.3f; col.scaleY = 0.3f
+            col.translationX = cx - x; col.translationY = cy - y
+            col.animate().alpha(1f).scaleX(1f).scaleY(1f).translationX(0f).translationY(0f)
+                .setStartDelay(i * 25L).setDuration(340).setInterpolator(Ui.softBounce).start()
+        }
+        // search engine, right in the middle of the arc
+        scrim.addView(Ui.text(this, prefs.engineName, 14f, bold = true).apply {
+            gravity = Gravity.CENTER; background = Ui.selectedChip(this@MainActivity); setPadding(dp(18), dp(10), dp(18), dp(10))
+            setOnClickListener { toggleEngine(); text = prefs.engineName }
+            Ui.squish(this)
+        }, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+            topMargin = (cy - radius * 0.62f).toInt()
+        })
+        scrim.addView(Ui.text(this, "Tap an action · tap outside to close", 12f, color = Ui.SOFT).apply { gravity = Gravity.CENTER },
+            FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP).apply { topMargin = (cy - radius - dp(84)).toInt().coerceAtLeast(statusInset) })
+        // the bubble becomes a close button
+        val close = Ui.text(this, "✕", 24f, bold = true, color = Color.BLACK).apply {
+            gravity = Gravity.CENTER; background = Ui.chip(this@MainActivity, Ui.ACCENT, 36f); elevation = dp(10).toFloat()
+            setOnClickListener { closeSheet() }
+            Ui.squish(this)
+        }
+        scrim.addView(close, FrameLayout.LayoutParams(dp(72), dp(72), Gravity.TOP or Gravity.START).apply {
+            leftMargin = (cx - dp(36)).toInt(); topMargin = (cy - dp(36)).toInt()
+        })
+        close.rotation = -90f; close.animate().rotation(0f).setDuration(260).setInterpolator(Ui.softBounce).start()
+    }
+
+    /** C · Corner pop-over: a small glass card above the bar's ⋯, on the right. */
+    private fun showPopMenu(animate: Boolean = true) {
+        val scrim = menuLayer("#4D000000", animate)
+        val t = active?.takeIf { it.url.isNotBlank() }
+        val w = root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val h = root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        val panel = CappedColumn(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = Ui.glass(this@MainActivity, 26f, 0xFA)
+            setPadding(dp(8), dp(8), dp(8), dp(8)); isClickable = true
+            elevation = dp(16).toFloat()
+            maxHeight = (h - statusInset - bottomInset - dp(96)).coerceAtLeast(dp(240))
+        }
+        if (t != null) {
+            val nav = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val navs: List<Pair<String, () -> Unit>> = listOf(
+                "←" to { closeSheet(); if (t.canGoBack) t.session?.goBack() else toast("Nothing to go back to"); Unit },
+                "→" to { closeSheet(); if (t.canGoForward) t.session?.goForward() else toast("Nothing ahead"); Unit },
+                "⟳" to { closeSheet(); t.session?.reload(); Unit },
+                (if (bookmarks.contains(t.url)) "★" else "☆") to { closeSheet(); toggleBookmark(); Unit },
+            )
+            navs.forEachIndexed { i, (icon, act) ->
+                nav.addView(Ui.text(this, icon, 20f, bold = true, color = if (i == 3) Ui.ACCENT else Ui.TEXT).apply {
+                    gravity = Gravity.CENTER; background = Ui.chip(this@MainActivity, radiusDp = 16f)
+                    layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }
+                    setOnClickListener { act() }; Ui.squish(this)
+                })
+            }
+            panel.addView(nav)
+        }
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val rows = ArrayList<Pair<String, () -> Unit>>()
+        rows += "＋   New tab" to { closeSheet(); newTab("", select = true); Unit }
+        rows += "⧉   Tabs" to { showTabs(); Unit }
+        rows += "★   Bookmarks" to { showBookmarks(); Unit }
+        rows += "↺   History" to { showHistory(); Unit }
+        if (t != null) {
+            rows += "⌕   Find in page" to { closeSheet(); startFind(); Unit }
+            rows += "⇪   Share" to { closeSheet(); share(t.url); Unit }
+            rows += "▭   ${if (t.desktop) "Mobile site" else "Desktop site"}" to { closeSheet(); toggleDesktop(t); Unit }
+        }
+        rows += "🕶   ${if (privacyMode) "Lock privacy" else "Privacy"}" to { closeSheet(); togglePrivacy(); Unit }
+        rows.forEach { (label, act) ->
+            list.addView(Ui.text(this, label, 15f).apply {
+                setPadding(dp(14), dp(12), dp(14), dp(12)); isClickable = true
+                setOnClickListener { act() }; Ui.squish(this)
+            })
+        }
+        list.addView(Ui.text(this, "SEARCH WITH", 11f, bold = true, color = Ui.LABEL).apply { letterSpacing = 0.25f; setPadding(dp(14), dp(10), dp(14), dp(2)) })
+        list.addView(chips(Prefs.engineNames.toList(), prefs.engine) {
+            prefs.engine = it; refreshBar(); refreshHome(); showPopMenu(false)
+        })
+        list.addView(Ui.text(this, "⚙   All settings", 15f, bold = true).apply {
+            setPadding(dp(14), dp(12), dp(14), dp(12)); isClickable = true
+            setOnClickListener { showFullMenu() }; Ui.squish(this)
+        })
+        panel.addView(ScrollView(this).apply { addView(list); isVerticalScrollBarEnabled = false },
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        val side = ((w - barWidth()) / 2).coerceAtLeast(0) + dp(8)
+        scrim.addView(panel, FrameLayout.LayoutParams(minOf(w - dp(24), dp(290)), WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply {
+            bottomMargin = bottomInset + dp(10) + dp(54) + dp(8); marginEnd = side
+        })
+        if (animate) {
+            panel.alpha = 0f; panel.scaleX = 0.85f; panel.scaleY = 0.85f
+            panel.post {
+                panel.pivotX = panel.width.toFloat(); panel.pivotY = panel.height.toFloat()
+                panel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(260).setInterpolator(Ui.softBounce).start()
+            }
+        }
+    }
+
     // ============================================================ menu (one flat panel)
 
-    private fun showMenu(animate: Boolean = true) {
+    private fun showFullMenu(animate: Boolean = true) {
         val t = active
         val update = Updater.available(this)
         showSheet("Connectable", animate = animate) { list ->
@@ -1529,50 +1698,50 @@ class MainActivity : Activity() {
             // settings that change right here
             section(list, "SEARCH")
             list.addView(chips(Prefs.engineNames.toList(), prefs.engine) {
-                prefs.engine = it; refreshBar(); refreshHome(); showMenu(false)
+                prefs.engine = it; refreshBar(); refreshHome(); showFullMenu(false)
             })
             section(list, "DARK MODE")
             list.addView(chips(listOf("dark" to "Dark sites", "force" to "Force every site dark", "off" to "Off"), prefs.darkMode) {
                 prefs.darkMode = it; Gecko.applyDarkMode(this)
                 toast(when (it) { "force" -> "Darkening every site (Dark Reader)"; "dark" -> "Sites with a dark mode will use it"; else -> "Dark mode off" })
-                showMenu(false)
+                showFullMenu(false)
             })
             section(list, "AD & TRACKER BLOCKER")
             list.addView(chips(listOf("on" to "On · uBlock Origin", "off" to "Off"), if (prefs.adBlock) "on" else "off") {
-                prefs.adBlock = it == "on"; Gecko.syncAdBlock(this); showMenu(false)
+                prefs.adBlock = it == "on"; Gecko.syncAdBlock(this); showFullMenu(false)
             })
             section(list, "TRACKING PROTECTION")
             list.addView(chips(listOf("standard" to "Standard", "strict" to "Strict · blocks more"), if (prefs.strictTracking) "strict" else "standard") {
                 prefs.strictTracking = it == "strict"; Gecko.applyPrivacy(this)
-                toast(if (prefs.strictTracking) "Strict on · if a site breaks, switch back to Standard" else "Standard tracking protection"); showMenu(false)
+                toast(if (prefs.strictTracking) "Strict on · if a site breaks, switch back to Standard" else "Standard tracking protection"); showFullMenu(false)
             })
             section(list, "GLOBAL PRIVACY CONTROL · ASK SITES NOT TO SELL YOUR DATA")
             list.addView(chips(listOf("on" to "On", "off" to "Off"), if (prefs.gpc) "on" else "off") {
-                prefs.gpc = it == "on"; Gecko.applyPrivacy(this); showMenu(false)
+                prefs.gpc = it == "on"; Gecko.applyPrivacy(this); showFullMenu(false)
             })
             section(list, "AUTO-PARK UNUSED TABS")
             list.addView(chips(listOf("3" to "3 days", "7" to "7 days", "14" to "14 days", "30" to "30 days", "0" to "Never"),
-                prefs.autoParkDays.toString()) { prefs.autoParkDays = it.toInt(); showMenu(false) })
+                prefs.autoParkDays.toString()) { prefs.autoParkDays = it.toInt(); showFullMenu(false) })
             section(list, "TEXT SIZE")
             list.addView(chips(listOf("85" to "Small", "100" to "Normal", "115" to "Large", "130" to "Larger", "150" to "Huge"), prefs.textSize.toString()) {
-                prefs.textSize = it.toInt(); runtime.settings.fontSizeFactor = it.toInt() / 100f; showMenu(false)
+                prefs.textSize = it.toInt(); runtime.settings.fontSizeFactor = it.toInt() / 100f; showFullMenu(false)
             })
             section(list, "SEARCH SUGGESTIONS")
-            list.addView(chips(listOf("on" to "On", "off" to "Off"), if (prefs.suggestions) "on" else "off") { prefs.suggestions = it == "on"; showMenu(false) })
+            list.addView(chips(listOf("on" to "On", "off" to "Off"), if (prefs.suggestions) "on" else "off") { prefs.suggestions = it == "on"; showFullMenu(false) })
             section(list, "HOME BACKGROUND")
             list.addView(chips(listOf("photos" to "📷 My photos", "glow" to "Theme glow", "plain" to "Plain"), prefs.homeBg) {
                 if (it == "photos" && bgPhotos().isEmpty()) { closeSheet(); pickBackgroundPhotos() }
-                else { prefs.homeBg = it; applyHomeBackground(); if (homeWrap.visibility == View.VISIBLE) nextBackground(false); showMenu(false) }
+                else { prefs.homeBg = it; applyHomeBackground(); if (homeWrap.visibility == View.VISIBLE) nextBackground(false); showFullMenu(false) }
             })
             if (prefs.homeBg == "photos") {
                 val n = bgPhotos().size
                 list.addView(chips(listOf("15" to "Every 15s", "60" to "Every minute", "300" to "Every 5 min", "0" to "Each visit"), prefs.bgInterval.toString()) {
-                    prefs.bgInterval = it.toInt(); scheduleBg(); showMenu(false)
+                    prefs.bgInterval = it.toInt(); scheduleBg(); showFullMenu(false)
                 })
                 list.addView(chips(listOf("manage" to "🖼 Adjust photos ($n)", "add" to "＋ Add", "clear" to "Remove all"), "") {
                     if (it == "manage") showPhotoManager()
                     else if (it == "add") { closeSheet(); pickBackgroundPhotos() }
-                    else { bgPhotos().forEach { f -> f.delete() }; prefs.homeBg = "glow"; applyHomeBackground(); showMenu(false) }
+                    else { bgPhotos().forEach { f -> f.delete() }; prefs.homeBg = "glow"; applyHomeBackground(); showFullMenu(false) }
                 })
             }
             section(list, "THEME")
@@ -1580,7 +1749,7 @@ class MainActivity : Activity() {
 
             section(list, "AUTOFILL · NAME, EMAIL, ADDRESS")
             list.addView(chips(listOf("on" to "On", "off" to "Off", "edit" to "✨ My info (${Autofill.load().size})"), if (Autofill.enabled) "on" else "off") {
-                if (it == "edit") showAutofill() else { Autofill.enabled = it == "on"; if (it == "off") hideFillStrip(); showMenu(false) }
+                if (it == "edit") showAutofill() else { Autofill.enabled = it == "on"; if (it == "off") hideFillStrip(); showFullMenu(false) }
             })
             section(list, "MORE")
             list.addView(chips(listOf("default" to "★ Make default browser", "import" to "⇩ Import", "clear" to "⌫ Clear site data", "update" to "⬆ Updates · b${Updater.installedBuild(this)}"), "") {
@@ -1630,7 +1799,7 @@ class MainActivity : Activity() {
                 (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
                 setOnClickListener {
                     prefs.themeId = th.id; Ui.theme = th
-                    skin(); refreshBar(); refreshTabPill(); refreshHome(); showMenu(false)
+                    skin(); refreshBar(); refreshTabPill(); refreshHome(); showFullMenu(false)
                 }
             })
         }
@@ -1895,6 +2064,13 @@ class MainActivity : Activity() {
     }
 
     private fun studioStyle(list: LinearLayout, st: Style) {
+        section(list, "MENU · WHAT ⋯ OPENS")
+        list.addView(chips(listOf("sheet" to "Full panel", "arc" to "Thumb arc", "pop" to "Corner pop-over"), prefs.menuStyle) {
+            prefs.menuStyle = it
+            toast(when (it) { "arc" -> "⋯ now opens the thumb arc"; "pop" -> "⋯ now opens the corner pop-over"; else -> "⋯ opens the full panel" })
+            showStudio(false)
+        })
+        list.addView(Ui.text(this, "Takes effect right away. Every style has a way into all settings.", 12f, color = Ui.SOFT).apply { setPadding(dp(14), 0, dp(14), dp(4)) })
         section(list, "CORNERS")
         list.addView(chips(listOf("sharp" to "▢ Sharp", "soft" to "▢ Soft", "bubbly" to "◯ Bubbly"), st.corners) { stStyle = st.copy(corners = it); showStudio(false) })
         section(list, "GLASS LOOK")
@@ -2156,7 +2332,7 @@ class MainActivity : Activity() {
                 prefs.homeBg = "photos"
                 toast("Added $n photo${if (n == 1) "" else "s"} to your home screen")
                 if (homeWrap.visibility == View.VISIBLE) nextBackground(animate = true) else applyHomeBackground()
-                if (sheet != null) showMenu(false)
+                if (sheet != null) showFullMenu(false)
             }
         }.start()
     }
@@ -2894,7 +3070,7 @@ class MainActivity : Activity() {
                 if (r == null) toast(when {
                     Updater.lastError.isNotBlank() -> "Couldn't check: ${Updater.lastError}"
                     else -> "Up to date · you're on build ${Updater.installedBuild(this)}" + (if (Updater.lastSeenBuild > 0) ", newest is ${Updater.lastSeenBuild}" else "")
-                }) else { menuBtn.text = "⋯•"; menuBtn.setTextColor(Ui.LABEL); showMenu(false) }
+                }) else { menuBtn.text = "⋯•"; menuBtn.setTextColor(Ui.LABEL); showFullMenu(false) }
             }
         }.start()
     }
