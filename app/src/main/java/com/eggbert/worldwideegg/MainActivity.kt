@@ -911,6 +911,7 @@ class MainActivity : Activity() {
             loadPrivacyTabs()
             privacyMode = true
             window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+            applyHomeBackground()
             tabs = privacyTabs
             active = null
             if (tabs.isEmpty()) newTab("", select = true) else select(privacyActive ?: tabs.maxByOrNull { it.lastUsed }!!)
@@ -930,6 +931,9 @@ class MainActivity : Activity() {
         privacyTabs.clear(); privacyActive = null
         privacyMode = false
         window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        homeBgA.setImageDrawable(null)
+        if (homeWrap.visibility == View.VISIBLE) nextBackground(false) else applyHomeBackground()
+        scheduleBg()
         tabs = normalTabs
         active = null
         val back = normalActive?.takeIf { it in tabs } ?: tabs.maxByOrNull { it.lastUsed }
@@ -2195,6 +2199,22 @@ class MainActivity : Activity() {
     private fun applyHomeBackground() {
         if (!::homeWrap.isInitialized) return
         val th = Ui.theme
+        if (privacyMode) {
+            // private mode: black, with the shushing face, so it's obvious at a glance
+            main.removeCallbacks(bgTick)
+            homeBgA.animate().cancel(); homeBgB.animate().cancel()
+            homeBgB.setImageDrawable(null); homeBgB.alpha = 0f
+            homeBgA.alpha = 1f; homeBgA.scaleX = 1f; homeBgA.scaleY = 1f
+            homeBgA.scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+            homeBgA.setPadding(dp(56), 0, dp(56), 0)
+            homeBgA.setImageResource(R.drawable.private_shush)
+            homeBgA.imageAlpha = 150
+            homeBgA.background = android.graphics.drawable.ColorDrawable(Color.BLACK)
+            homeScrim.background = null
+            return
+        }
+        homeBgA.scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+        homeBgA.setPadding(0, 0, 0, 0); homeBgA.imageAlpha = 255
         val photos = prefs.homeBg == "photos" && bgPhotos().isNotEmpty()
         if (!photos) {
             homeBgA.setImageDrawable(null); homeBgB.setImageDrawable(null); homeBgB.alpha = 0f
@@ -2222,7 +2242,7 @@ class MainActivity : Activity() {
     private fun scheduleBg() {
         main.removeCallbacks(bgTick)
         val secs = prefs.bgInterval
-        if (secs > 0 && prefs.homeBg == "photos" && bgPhotos().size > 1 && homeWrap.visibility == View.VISIBLE)
+        if (secs > 0 && !privacyMode && prefs.homeBg == "photos" && bgPhotos().size > 1 && homeWrap.visibility == View.VISIBLE)
             main.postDelayed(bgTick, secs * 1000L)
     }
 
@@ -2230,7 +2250,7 @@ class MainActivity : Activity() {
     private fun nextBackground(animate: Boolean) {
         applyHomeBackground()
         val photos = bgPhotos()
-        if (prefs.homeBg != "photos" || photos.isEmpty()) return
+        if (privacyMode || prefs.homeBg != "photos" || photos.isEmpty()) return
         bgIndex = (bgIndex + 1) % photos.size
         val file = photos[bgIndex]
         Thread {

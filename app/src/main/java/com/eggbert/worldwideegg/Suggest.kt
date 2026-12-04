@@ -11,8 +11,7 @@ object Suggest {
         val e = Uri.encode(q)
         val url = when (engine) {
             "bing" -> "https://api.bing.com/osjson.aspx?query=$e"
-            // Startpage has no public suggestions feed, so it borrows DuckDuckGo's private one
-            "ddg", "startpage" -> "https://duckduckgo.com/ac/?q=$e&type=list"
+            "ddg" -> "https://duckduckgo.com/ac/?q=$e&type=list"
             else -> "https://suggestqueries.google.com/complete/search?client=firefox&q=$e"
         }
         val c = URL(url).openConnection() as HttpURLConnection

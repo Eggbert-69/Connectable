@@ -52,7 +52,7 @@ class Prefs(context: Context) {
     private val p = context.getSharedPreferences("wwe", Context.MODE_PRIVATE)
 
     var engine: String
-        get() = p.getString("engine", "google") ?: "google"
+        get() = (p.getString("engine", "google") ?: "google").let { if (it in engineNames) it else "google" }
         set(v) = p.edit().putString("engine", v).apply()
 
     /** Firefox's "Strict" tracking protection: blocks more, occasionally breaks a site. */
@@ -134,17 +134,16 @@ class Prefs(context: Context) {
         return when (engine) {
             "bing" -> "https://www.bing.com/search?q=$e"
             "ddg" -> "https://duckduckgo.com/?q=$e"
-            "startpage" -> "https://www.startpage.com/do/search?q=$e"
             else -> "https://www.google.com/search?q=$e"
         }
     }
 
     val engineName get() = engineNames[engine] ?: "Google"
-    val engineLetter get() = when (engine) { "bing" -> "B"; "ddg" -> "D"; "startpage" -> "S"; else -> "G" }
+    val engineLetter get() = when (engine) { "bing" -> "B"; "ddg" -> "D"; else -> "G" }
     fun nextEngine(): String { val k = engineNames.keys.toList(); return k[(k.indexOf(engine) + 1) % k.size] }
 
     companion object {
-        val engineNames = linkedMapOf("google" to "Google", "bing" to "Bing", "ddg" to "DuckDuckGo", "startpage" to "Startpage")
+        val engineNames = linkedMapOf("google" to "Google", "bing" to "Bing", "ddg" to "DuckDuckGo")
     }
 }
 
