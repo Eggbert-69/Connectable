@@ -258,8 +258,16 @@ class MainActivity : Activity() {
 
         root = FrameLayout(this).apply { setBackgroundColor(Color.parseColor("#141210")) }
 
-        gecko = GeckoView(this)
+        gecko = PullGecko(this).apply {
+            atTop = { sheet == null && !urlField.hasFocus() && active?.url?.isNotBlank() == true }
+            onPull = { p -> showPull(p) }
+            onRelease = { go -> endPull(go) }
+        }
         root.addView(gecko, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        pullDot = Ui.text(this, "⟳", 22f, bold = true).apply {
+            gravity = Gravity.CENTER; visibility = View.GONE; elevation = dp(8).toFloat()
+        }
+        root.addView(pullDot, FrameLayout.LayoutParams(dp(46), dp(46), Gravity.TOP or Gravity.CENTER_HORIZONTAL))
 
         homeWrap = FrameLayout(this).apply { visibility = View.GONE }
         homeBgA = android.widget.ImageView(this).apply { scaleType = android.widget.ImageView.ScaleType.CENTER_CROP }
@@ -1458,6 +1466,43 @@ class MainActivity : Activity() {
                     onSwipe = { history.remove(p.url) }))
             }
         }
+    }
+
+    // ============================================================ swipe down to refresh
+
+    private lateinit var pullDot: TextView
+    private var pullArmed = false
+
+    private fun showPull(p: Float) {
+        if (pullDot.visibility != View.VISIBLE) {
+            pullDot.background = Ui.glass(this, 23f, 0xF4)
+            pullDot.animate().cancel()
+            pullDot.visibility = View.VISIBLE; pullArmed = false
+        }
+        val start = statusInset - dp(52).toFloat()
+        val q = p.coerceAtMost(1f)
+        val extra = (p - 1f).coerceIn(0f, 1f) * dp(24)   // a little give past the line
+        pullDot.translationY = start + q * dp(72) + extra
+        pullDot.alpha = (p * 1.6f).coerceAtMost(1f)
+        pullDot.rotation = p * 270f
+        val armed = p >= 1f
+        if (armed != pullArmed) {
+            pullArmed = armed
+            if (armed) root.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+            pullDot.setTextColor(if (armed) Ui.ACCENT else Ui.TEXT)
+            pullDot.animate().scaleX(if (armed) 1.15f else 1f).scaleY(if (armed) 1.15f else 1f).setDuration(120).start()
+        }
+    }
+
+    private fun endPull(go: Boolean) {
+        val hide = {
+            pullDot.animate().translationY(statusInset - dp(52).toFloat()).alpha(0f).scaleX(1f).scaleY(1f).setDuration(220)
+                .withEndAction { pullDot.visibility = View.GONE }.start()
+        }
+        if (!go) { hide(); return }
+        active?.session?.reload()
+        pullDot.setTextColor(Ui.ACCENT)
+        pullDot.animate().rotationBy(720f).setDuration(750).withEndAction { hide() }.start()
     }
 
     // ============================================================ menu styles (picked in Theme studio › Style)
