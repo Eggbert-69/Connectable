@@ -312,7 +312,10 @@ class MainActivity : Activity() {
         root.addView(suggestScroll, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
 
         // ---- floating bar
-        barHolder = SwipeUpFrame(this) { showTabs() }.apply { clipChildren = false }
+        barHolder = SwipeUpFrame(this, onSwipeUp = { showTabs() },
+            // swipe down on the bar tucks it into the little bubble (only over a page, not on the home screen or while typing)
+            canSwipeDown = { !minimized && !fullscreen && homeWrap.visibility != View.VISIBLE && !urlField.hasFocus() && findBar.visibility != View.VISIBLE },
+            onSwipeDown = { setMinimized(true) }).apply { clipChildren = false }
         barFull = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(6), 0, dp(6), 0)
