@@ -2176,7 +2176,11 @@ class MainActivity : Activity() {
 
     // ============================================================ home screen
 
+    /** Jump back in starts folded each time you come back to the home screen; tap its title to open it. */
+    private var jumpOpen = false
+
     private fun showHome(on: Boolean) {
+        if (on && homeWrap.visibility != View.VISIBLE) jumpOpen = false
         gecko.visibility = if (on) View.INVISIBLE else View.VISIBLE
         main.removeCallbacks(bgTick)
         if (on) {
@@ -2432,9 +2436,11 @@ class MainActivity : Activity() {
         val recent = history.items.asSequence().filter { !it.url.contains("/search?") }.distinctBy { host(it.url) }.take(8).toList()
         if (recent.isNotEmpty()) {
             val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(6), 0, dp(2), dp(10)) }
-            head.addView(Ui.text(this, "JUMP BACK IN", 12.5f, bold = true, color = Ui.LABEL).apply {
+            val jumpLabel = Ui.text(this, (if (jumpOpen) "▾  " else "▸  ") + "JUMP BACK IN · ${recent.size}", 12.5f, bold = true, color = Ui.LABEL).apply {
                 letterSpacing = 0.25f; layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
-            })
+                setPadding(0, dp(8), 0, dp(8)); isClickable = true
+            }
+            head.addView(jumpLabel)
             if (parked.items.isNotEmpty()) head.addView(Ui.text(this, "⏸ Parked · ${parked.items.size}", 13f, bold = true).apply {
                 background = Ui.chip(this@MainActivity); setPadding(dp(12), dp(7), dp(12), dp(7))
                 setOnClickListener { showParked() }
@@ -2477,6 +2483,13 @@ class MainActivity : Activity() {
             }
             val hs = android.widget.HorizontalScrollView(this).apply { addView(row); isHorizontalScrollBarEnabled = false; clipToPadding = false }
             cardsRow = hs
+            hs.visibility = if (jumpOpen) View.VISIBLE else View.GONE
+            jumpLabel.setOnClickListener {
+                jumpOpen = !jumpOpen
+                jumpLabel.text = (if (jumpOpen) "▾  " else "▸  ") + "JUMP BACK IN · ${recent.size}"
+                TransitionManager.beginDelayedTransition(homeWrap, ChangeBounds().apply { duration = 260; interpolator = Ui.softBounce })
+                hs.visibility = if (jumpOpen) View.VISIBLE else View.GONE
+            }
             bottom.addView(hs)
         } else cardsRow = null
 
