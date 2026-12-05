@@ -59,6 +59,7 @@ class MainActivity : Activity() {
         const val REQ_IMPORT = 13
         const val REQ_BG = 15
         const val REQ_CAL = 16
+        const val REQ_NOTIFY = 17
         private const val MAX_LIVE_SESSIONS = 6
     }
 
@@ -171,6 +172,7 @@ class MainActivity : Activity() {
     }
 
     override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+        if (arcDragging) { arcDrag(ev); return true }
         if (started && ::homeWrap.isInitialized && homeWrap.visibility == View.VISIBLE && sheet == null && grid == null && !urlField.hasFocus()) {
             val r = android.graphics.Rect(); barHolder.getGlobalVisibleRect(r)
             if (!(ev.actionMasked == android.view.MotionEvent.ACTION_DOWN && r.contains(ev.rawX.toInt(), ev.rawY.toInt()))) homeSwipe.feed(ev)
@@ -286,7 +288,7 @@ class MainActivity : Activity() {
             var x0 = 0f; var y0 = 0f; var start = 0; var live = 0; var moved = false
             setOnTouchListener { v, e ->
                 when (e.actionMasked) {
-                    android.view.MotionEvent.ACTION_DOWN -> { x0 = e.rawX; y0 = e.rawY; start = prefs.unfoldedPad; live = start; moved = false }
+                    android.view.MotionEvent.ACTION_DOWN -> { x0 = e.rawX; y0 = e.rawY; start = sitePad(); live = start; moved = false }
                     android.view.MotionEvent.ACTION_MOVE -> {
                         val dx = e.rawX - x0; val dy = e.rawY - y0
                         if (!moved && (Math.abs(dx) > dp(6) || Math.abs(dy) > dp(6))) {
@@ -307,7 +309,9 @@ class MainActivity : Activity() {
                     }
                     android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
                         if (moved) {
+                            // this site keeps it, and it becomes the starting point for sites you haven't set
                             prefs.unfoldedPad = live
+                            active?.url?.let { prefs.setSite("pad", host(it), live) }
                             padLabel.animate().alpha(0f).setStartDelay(500).setDuration(250).withEndAction { padLabel.visibility = View.GONE }.start()
                         }
                     }
@@ -409,6 +413,7 @@ class MainActivity : Activity() {
         menuBtn = Ui.text(this, "⋯", 22f, bold = true).apply {
             gravity = Gravity.CENTER; layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
             setOnClickListener { showMenu() }
+            setOnLongClickListener { holdArc() }
             Ui.squish(this)
         }
         barFull.addView(engineChip); barFull.addView(urlField); barFull.addView(starBtn); barFull.addView(menuBtn)
@@ -445,6 +450,7 @@ class MainActivity : Activity() {
             maxLines = 1; ellipsize = TextUtils.TruncateAt.END
             elevation = dp(8).toFloat()
             setOnClickListener { setMinimized(false) }
+            setOnLongClickListener { holdArc() }
         }
         barHolder.addView(barMini, FrameLayout.LayoutParams(WRAP_CONTENT, dp(30), Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM))
         root.addView(barHolder, FrameLayout.LayoutParams(MATCH_PARENT, dp(54), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
@@ -542,6 +548,12 @@ class MainActivity : Activity() {
         (gecko.layoutParams as FrameLayout.LayoutParams).topMargin = if (on) 0 else statusInset
         gecko.requestLayout()
         applyPagePad()
+        // a fullscreen video shrinks into a floating window when you leave the app
+        try {
+            setPictureInPictureParams(android.app.PictureInPictureParams.Builder()
+                .setAutoEnterEnabled(on).setSeamlessResizeEnabled(true)
+                .setAspectRatio(android.util.Rational(16, 9)).build())
+        } catch (_: Exception) { }
         window.insetsController?.let {
             if (on) {
                 it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -801,6 +813,7 @@ class MainActivity : Activity() {
         minimized = true; setMinimized(false)
         showHome(t.url.isBlank())
         refreshBar(); refreshTabPill(); trimSessions(); saveTabsSoon()
+        applySite()
     }
 
     private fun attachWhenOpen(s: GeckoSession, tries: Int) {
@@ -1026,7 +1039,9 @@ class MainActivity : Activity() {
         s.navigationDelegate = object : GeckoSession.NavigationDelegate {
             override fun onLocationChange(session: GeckoSession, url: String?, perms: List<GeckoSession.PermissionDelegate.ContentPermission>, hasUserGesture: Boolean) {
                 if (url != null && url != "about:blank") t.url = url
-                if (t === active) refreshBar()
+                if (t === active) { refreshBar(); applySite() }
+                // this site was last used as a desktop site: open it that way again
+                if (url != null && url.startsWith("http") && !t.desktop && prefs.site("desk", host(url)) == 1) main.post { if (!t.desktop) toggleDesktop(t) }
                 saveTabsSoon()
             }
             override fun onCanGoBack(session: GeckoSession, canGoBack: Boolean) { t.canGoBack = canGoBack }
@@ -1066,6 +1081,25 @@ class MainActivity : Activity() {
             override fun onCloseRequest(session: GeckoSession) { closeTab(t) }
             override fun onCrash(session: GeckoSession) { recover(t) }
             override fun onKill(session: GeckoSession) { recover(t) }
+        }
+
+        s.mediaSessionDelegate = object : org.mozilla.geckoview.MediaSession.Delegate {
+            override fun onActivated(session: GeckoSession, ms: org.mozilla.geckoview.MediaSession) { }
+            override fun onPlay(session: GeckoSession, ms: org.mozilla.geckoview.MediaSession) {
+                MediaService.current = ms; MediaService.playing = true
+                MediaService.title = t.title.ifBlank { host(t.url) }; MediaService.site = host(t.url)
+                askNotifyOnce()
+                MediaService.update(this@MainActivity)
+            }
+            override fun onPause(session: GeckoSession, ms: org.mozilla.geckoview.MediaSession) {
+                if (MediaService.current === ms) { MediaService.playing = false; MediaService.update(this@MainActivity) }
+            }
+            override fun onStop(session: GeckoSession, ms: org.mozilla.geckoview.MediaSession) {
+                if (MediaService.current === ms) { MediaService.current = null; MediaService.stop(this@MainActivity) }
+            }
+            override fun onDeactivated(session: GeckoSession, ms: org.mozilla.geckoview.MediaSession) {
+                if (MediaService.current === ms) { MediaService.current = null; MediaService.stop(this@MainActivity) }
+            }
         }
 
         s.progressDelegate = object : GeckoSession.ProgressDelegate {
@@ -1537,16 +1571,133 @@ class MainActivity : Activity() {
     private lateinit var padHandle: View
     private lateinit var padLabel: TextView
 
-    private fun applyPagePad(pct: Int = prefs.unfoldedPad) {
+    private var padNow = -1
+
+    /** This site's own padding if it has one, otherwise your usual. */
+    private fun sitePad(): Int = active?.url?.let { prefs.site("pad", host(it)) }?.takeIf { it >= 0 } ?: prefs.unfoldedPad
+
+    /** Puts back what this site remembers: side padding and text size. */
+    private fun applySite() {
+        applyPagePad()
+        val h = active?.url?.let { host(it) } ?: ""
+        val want = prefs.site("text", h).takeIf { it > 0 } ?: prefs.textSize
+        val f = want / 100f
+        if (runtime.settings.fontSizeFactor != f) runtime.settings.fontSizeFactor = f
+    }
+
+    private fun applyPagePad(pct: Int = sitePad()) {
         if (!::padHandle.isInitialized) return
         val w = root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
         val on = w >= dp(560) && !fullscreen
         val side = if (on) w * pct / 100 else 0
+        padNow = pct
         (gecko.layoutParams as FrameLayout.LayoutParams).apply { leftMargin = side; rightMargin = side }
         gecko.requestLayout()
         padHandle.visibility = if (on) View.VISIBLE else View.GONE
         (padHandle.layoutParams as FrameLayout.LayoutParams).bottomMargin = bottomInset
         padHandle.requestLayout()
+    }
+
+    // ============================================================ reader mode
+
+    private fun showReader(t: Tab) {
+        val url = t.url
+        closeSheet(animate = false)
+        val bg = Ui.theme.bg
+        val page = FrameLayout(this).apply { setBackgroundColor(bg); isClickable = true; alpha = 0f }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), statusInset + dp(70), dp(22), bottomInset + dp(60))
+        }
+        val scroll = ScrollView(this).apply { addView(col); isVerticalScrollBarEnabled = false; clipToPadding = false }
+        val maxW = dp(680)
+        page.addView(scroll, FrameLayout.LayoutParams(if (root.width > maxW + dp(40)) maxW else MATCH_PARENT, MATCH_PARENT, Gravity.CENTER_HORIZONTAL))
+        val loading = Ui.text(this, "Getting the article…", 15f, color = Ui.SOFT).apply { gravity = Gravity.CENTER }
+        col.addView(loading, LinearLayout.LayoutParams(MATCH_PARENT, dp(200)))
+
+        // top controls: close, smaller, bigger
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), statusInset + dp(8), dp(12), dp(8))
+            background = android.graphics.drawable.GradientDrawable(android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(bg, Color.TRANSPARENT))
+        }
+        fun btn(label: String, desc: String, act: () -> Unit) = Ui.text(this, label, 17f, bold = true).apply {
+            gravity = Gravity.CENTER; contentDescription = desc; background = Ui.glass(this@MainActivity, 22f, 0xEC)
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginEnd = dp(8) }
+            setOnClickListener { act() }; Ui.squish(this)
+        }
+        val texts = ArrayList<TextView>()
+        fun resize(d: Int) {
+            prefs.readerSize = (prefs.readerSize + d).coerceIn(14, 30)
+            texts.forEach { tv -> tv.textSize = prefs.readerSize * ((tv.tag as? Float) ?: 1f) }
+        }
+        top.addView(btn("✕", "Close reader") { closeSheet() })
+        top.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        top.addView(btn("A−", "Smaller text") { resize(-1) })
+        top.addView(btn("A+", "Bigger text") { resize(1) })
+        page.addView(top, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
+
+        root.addView(page, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        sheet = page
+        page.animate().alpha(1f).setDuration(180).start()
+
+        Thread {
+            val art = try { Reader.load(url) } catch (_: Throwable) { null }
+            main.post {
+                if (sheet !== page) return@post
+                col.removeView(loading)
+                if (art == null) {
+                    col.addView(Ui.text(this, "Reader mode couldn't find an article on this page.\n\nIt works best on news stories, blogs and recipes. Pages behind a sign-in may not open here.", 16f, color = Ui.SOFT).apply { gravity = Gravity.CENTER; setLineSpacing(0f, 1.25f) })
+                    return@post
+                }
+                val size = prefs.readerSize.toFloat()
+                fun add(v: TextView, scale: Float, topGap: Int) {
+                    v.tag = scale; v.textSize = size * scale; texts += v
+                    v.setTextIsSelectable(true)
+                    col.addView(v, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = topGap })
+                }
+                col.addView(Ui.text(this, art.site.uppercase() + "  ·  ${art.minutes} MIN READ", 12f, bold = true, color = Ui.LABEL).apply { letterSpacing = 0.18f })
+                add(Ui.text(this, art.title, 1f, bold = true).apply { setLineSpacing(0f, 1.12f); setShadowLayer(0f, 0f, 0f, 0) }, 1.55f, dp(10))
+                col.addView(View(this).apply { setBackgroundColor(Ui.theme.accent) }, LinearLayout.LayoutParams(dp(48), dp(3)).apply { topMargin = dp(18); bottomMargin = dp(6) })
+                art.blocks.forEach { b ->
+                    when (b) {
+                        is Reader.Block.Heading -> add(Ui.text(this, b.text, 1f, bold = true).apply { setShadowLayer(0f, 0f, 0f, 0) }, 1.2f, dp(24))
+                        is Reader.Block.Para -> add(Ui.text(this, b.text, 1f).apply { setLineSpacing(0f, 1.45f); setShadowLayer(0f, 0f, 0f, 0) }, 1f, dp(14))
+                        is Reader.Block.Bullet -> add(Ui.text(this, "•  " + b.text, 1f).apply { setLineSpacing(0f, 1.4f); setShadowLayer(0f, 0f, 0f, 0); setPadding(dp(8), 0, 0, 0) }, 1f, dp(8))
+                        is Reader.Block.Quote -> add(Ui.text(this, b.text, 1f, color = Ui.SOFT).apply {
+                            setLineSpacing(0f, 1.4f); setShadowLayer(0f, 0f, 0f, 0); setTypeface(typeface, android.graphics.Typeface.ITALIC); setPadding(dp(18), dp(4), 0, dp(4))
+                        }, 1f, dp(16))
+                        is Reader.Block.Image -> {
+                            val iv = android.widget.ImageView(this).apply { adjustViewBounds = true; scaleType = android.widget.ImageView.ScaleType.FIT_CENTER; clipToOutline = true
+                                outlineProvider = object : android.view.ViewOutlineProvider() { override fun getOutline(v: View, o: android.graphics.Outline) { o.setRoundRect(0, 0, v.width, v.height, dp(14).toFloat()) } } }
+                            col.addView(iv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(18) })
+                            Thread {
+                                val bmp = try {
+                                    java.net.URL(b.src).openStream().use { ins ->
+                                        val bytes = ins.readBytes()
+                                        val o = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
+                                        var sample = 1; while (o.outWidth / sample > 1400) sample *= 2
+                                        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample })
+                                    }
+                                } catch (_: Throwable) { null }
+                                main.post { if (bmp != null) iv.setImageBitmap(bmp) else col.removeView(iv) }
+                            }.start()
+                        }
+                    }
+                }
+                col.addView(Ui.text(this, "Open the full page ›", 14f, bold = true, color = Ui.ACCENT).apply {
+                    setPadding(0, dp(30), 0, dp(10)); setOnClickListener { closeSheet() }
+                })
+            }
+        }.start()
+    }
+
+    private fun askNotifyOnce() {
+        if (prefs.askedNotify) return
+        prefs.askedNotify = true
+        if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFY)
     }
 
     // ============================================================ swipe down to refresh
@@ -1630,6 +1781,39 @@ class MainActivity : Activity() {
         )
     }
 
+    // hold the ⋯ (or the bubble), slide onto an action, let go
+    private val arcOrbs = ArrayList<Pair<View, () -> Unit>>()
+    private var arcDragging = false
+    private var arcHover: View? = null
+
+    private fun holdArc(): Boolean {
+        if (prefs.menuStyle != "arc") return false
+        root.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        showArcMenu()
+        arcDragging = true; arcHover = null
+        return true
+    }
+
+    private fun arcDrag(ev: android.view.MotionEvent) {
+        val r = android.graphics.Rect()
+        val hit = arcOrbs.firstOrNull { (v, _) -> v.getGlobalVisibleRect(r) && r.apply { inset(-dp(6), -dp(6)) }.contains(ev.rawX.toInt(), ev.rawY.toInt()) }
+        when (ev.actionMasked) {
+            android.view.MotionEvent.ACTION_MOVE -> if (hit?.first !== arcHover) {
+                arcHover?.animate()?.scaleX(1f)?.scaleY(1f)?.setDuration(120)?.start()
+                arcHover = hit?.first
+                arcHover?.let { it.animate().scaleX(1.18f).scaleY(1.18f).setDuration(120).start(); it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK) }
+            }
+            android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                arcDragging = false
+                arcHover?.animate()?.scaleX(1f)?.scaleY(1f)?.setDuration(120)?.start(); arcHover = null
+                // let go on an action: do it. Let go anywhere else: the arc stays open for taps.
+                if (ev.actionMasked == android.view.MotionEvent.ACTION_UP && hit != null) {
+                    hit.first.performHapticFeedback(HapticFeedbackConstants.CONFIRM); hit.second()
+                }
+            }
+        }
+    }
+
     /** B · Thumb arc: round glass buttons fan out around the bar at thumb height. */
     private fun showArcMenu() {
         val scrim = menuLayer("#A6000000")
@@ -1640,6 +1824,7 @@ class MainActivity : Activity() {
         val radius = minOf(dp(150), w / 2 - dp(46)).toFloat()
         val orb = dp(60); val cell = dp(86)
         val acts = arcActions()
+        arcOrbs.clear()
         acts.forEachIndexed { i, (icon, label, act) ->
             val ang = Math.toRadians(166.0 - i * (152.0 / (acts.size - 1)))
             val x = cx + radius * Math.cos(ang).toFloat()
@@ -1654,6 +1839,7 @@ class MainActivity : Activity() {
             })
             col.addView(Ui.text(this, label, 12f, bold = true).apply { gravity = Gravity.CENTER; maxLines = 1; setPadding(0, dp(5), 0, 0) })
             Ui.squish(col)
+            arcOrbs += col to act
             scrim.addView(col, FrameLayout.LayoutParams(cell, WRAP_CONTENT, Gravity.TOP or Gravity.START).apply {
                 leftMargin = (x - cell / 2f).toInt(); topMargin = (y - orb / 2f).toInt()
             })
@@ -1670,7 +1856,7 @@ class MainActivity : Activity() {
         }, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
             topMargin = (cy - radius * 0.62f).toInt()
         })
-        scrim.addView(Ui.text(this, "Tap an action · tap outside to close", 12f, color = Ui.SOFT).apply { gravity = Gravity.CENTER },
+        scrim.addView(Ui.text(this, "Slide to an action and let go · or tap", 12f, color = Ui.SOFT).apply { gravity = Gravity.CENTER },
             FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP).apply { topMargin = (cy - radius - dp(84)).toInt().coerceAtLeast(statusInset) })
         // the bubble becomes a close button
         val close = Ui.text(this, "✕", 24f, bold = true, color = Color.BLACK).apply {
@@ -1724,6 +1910,7 @@ class MainActivity : Activity() {
             rows += "⌕   Find in page" to { closeSheet(); startFind(); Unit }
             rows += "⇪   Share" to { closeSheet(); share(t.url); Unit }
             rows += "▭   ${if (t.desktop) "Mobile site" else "Desktop site"}" to { closeSheet(); toggleDesktop(t); Unit }
+            rows += "📖   Reader mode" to { showReader(t); Unit }
         }
         rows += "🕶   ${if (privacyMode) "Lock privacy" else "Privacy"}" to { closeSheet(); togglePrivacy(); Unit }
         rows.forEach { (label, act) ->
@@ -1785,6 +1972,7 @@ class MainActivity : Activity() {
                 acts += Triple("▭", if (t!!.desktop) "Mobile" else "Desktop") { closeSheet(); toggleDesktop(t) }
                 acts += Triple("⌂", "Home screen") { closeSheet(); addShortcut(t) }
                 acts += Triple("⎙", "Save PDF") { closeSheet(); savePdf(t) }
+                acts += Triple("📖", "Reader") { showReader(t!!) }
             }
             acts += Triple("✨", "Autofill") { showAutofill() }
             acts += Triple("⇩", "Downloads") {
@@ -1848,9 +2036,20 @@ class MainActivity : Activity() {
             section(list, "AUTO-PARK UNUSED TABS")
             list.addView(chips(listOf("3" to "3 days", "7" to "7 days", "14" to "14 days", "30" to "30 days", "0" to "Never"),
                 prefs.autoParkDays.toString()) { prefs.autoParkDays = it.toInt(); showFullMenu(false) })
+            val siteHost = t?.url?.let { host(it) } ?: ""
+            if (siteHost.isNotBlank()) {
+                section(list, "TEXT SIZE · ${siteHost.uppercase()} ONLY")
+                list.addView(chips(listOf("-1" to "Same as usual", "85" to "Small", "100" to "Normal", "115" to "Large", "130" to "Larger", "150" to "Huge"), prefs.site("text", siteHost).toString()) {
+                    prefs.setSite("text", siteHost, it.toInt()); applySite(); showFullMenu(false)
+                })
+            }
+            section(list, "COOKIE POP-UPS")
+            list.addView(chips(listOf("on" to "Decline them for me", "off" to "Leave them"), if (prefs.cookieDecline) "on" else "off") {
+                prefs.cookieDecline = it == "on"; Gecko.applyPrivacy(this); showFullMenu(false)
+            })
             section(list, "TEXT SIZE")
             list.addView(chips(listOf("85" to "Small", "100" to "Normal", "115" to "Large", "130" to "Larger", "150" to "Huge"), prefs.textSize.toString()) {
-                prefs.textSize = it.toInt(); runtime.settings.fontSizeFactor = it.toInt() / 100f; showFullMenu(false)
+                prefs.textSize = it.toInt(); applySite(); showFullMenu(false)
             })
             section(list, "SEARCH SUGGESTIONS")
             list.addView(chips(listOf("on" to "On", "off" to "Off"), if (prefs.suggestions) "on" else "off") { prefs.suggestions = it == "on"; showFullMenu(false) })
@@ -3162,6 +3361,7 @@ class MainActivity : Activity() {
 
     private fun toggleDesktop(t: Tab) {
         t.desktop = !t.desktop
+        prefs.setSite("desk", host(t.url), if (t.desktop) 1 else -1)
         t.session?.let { s -> if (gecko.session === s) gecko.releaseSession(); s.close() }
         t.session = null; t.stateJson = null
         select(t)

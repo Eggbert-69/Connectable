@@ -105,6 +105,27 @@ class Prefs(context: Context) {
         get() = p.getBoolean("suggest", true)
         set(v) = p.edit().putBoolean("suggest", v).apply()
 
+    /** Say no to "accept cookies" banners automatically. */
+    var cookieDecline: Boolean
+        get() = p.getBoolean("cookie_decline", true)
+        set(v) = p.edit().putBoolean("cookie_decline", v).apply()
+
+    /** Reader mode text size in sp. */
+    var readerSize: Int
+        get() = p.getInt("reader_size", 19)
+        set(v) = p.edit().putInt("reader_size", v).apply()
+
+    var askedNotify: Boolean
+        get() = p.getBoolean("asked_notify", false)
+        set(v) = p.edit().putBoolean("asked_notify", v).apply()
+
+    /** Per-site memory: "desk" (1 = desktop site), "pad" (side padding %), "text" (text size %). -1 = not set. */
+    fun site(kind: String, host: String): Int = if (host.isBlank()) -1 else p.getInt("site_${kind}_$host", -1)
+    fun setSite(kind: String, host: String, v: Int) {
+        if (host.isBlank()) return
+        if (v < 0) p.edit().remove("site_${kind}_$host").apply() else p.edit().putInt("site_${kind}_$host", v).apply()
+    }
+
     /** Side padding around web pages on the unfolded screen, % of the width on each side. Folded never has any. */
     var unfoldedPad: Int
         get() = p.getInt("unfolded_pad", 0)

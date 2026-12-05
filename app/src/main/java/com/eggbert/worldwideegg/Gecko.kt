@@ -37,6 +37,8 @@ object Gecko {
             .strictSocialTrackingProtection(strict)
             .cookieBehavior(ContentBlocking.CookieBehavior.ACCEPT_FIRST_PARTY_AND_ISOLATE_OTHERS)
             .safeBrowsing(ContentBlocking.SafeBrowsing.DEFAULT)
+            .cookieBannerHandlingMode(cookieMode(c))
+            .cookieBannerHandlingModePrivateBrowsing(cookieMode(c))
             .build()
         val settings = GeckoRuntimeSettings.Builder()
             .contentBlocking(blocking)
@@ -76,7 +78,14 @@ object Gecko {
         s.contentBlocking.setEnhancedTrackingProtectionLevel(if (p.strictTracking) ContentBlocking.EtpLevel.STRICT else ContentBlocking.EtpLevel.DEFAULT)
         s.contentBlocking.setStrictSocialTrackingProtection(p.strictTracking)
         s.setGlobalPrivacyControl(p.gpc)
+        s.contentBlocking.setCookieBannerMode(cookieMode(c))
+        s.contentBlocking.setCookieBannerModePrivateBrowsing(cookieMode(c))
     }
+
+    /** Reject cookie banners for you (falls back to accepting only when a site offers no "reject"). */
+    private fun cookieMode(c: Context) =
+        if (Prefs(c).cookieDecline) ContentBlocking.CookieBannerMode.COOKIE_BANNER_MODE_REJECT
+        else ContentBlocking.CookieBannerMode.COOKIE_BANNER_MODE_DISABLED
 
     fun syncAdBlock(c: Context) = syncExtensions(c)
 
