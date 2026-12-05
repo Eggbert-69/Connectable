@@ -105,6 +105,11 @@ class Prefs(context: Context) {
         get() = p.getBoolean("suggest", true)
         set(v) = p.edit().putBoolean("suggest", v).apply()
 
+    /** Side padding around web pages on the unfolded screen, % of the width on each side. Folded never has any. */
+    var unfoldedPad: Int
+        get() = p.getInt("unfolded_pad", 0)
+        set(v) = p.edit().putInt("unfolded_pad", v).apply()
+
     var menuStyle: String
         get() = p.getString("menu_style", "sheet") ?: "sheet"
         set(v) = p.edit().putString("menu_style", v).apply()

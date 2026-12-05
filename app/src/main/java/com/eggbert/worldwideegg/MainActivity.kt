@@ -268,6 +268,48 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER; visibility = View.GONE; elevation = dp(8).toFloat()
         }
         root.addView(pullDot, FrameLayout.LayoutParams(dp(46), dp(46), Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+        // invisible grip in the bottom-right corner: drag it in to pad the page on the unfolded screen
+        padHandle = View(this).apply {
+            visibility = View.GONE
+            var x0 = 0f; var start = 0; var live = 0; var moved = false
+            setOnTouchListener { v, e ->
+                when (e.actionMasked) {
+                    android.view.MotionEvent.ACTION_DOWN -> { x0 = e.rawX; start = prefs.unfoldedPad; live = start; moved = false }
+                    android.view.MotionEvent.ACTION_MOVE -> {
+                        val dx = e.rawX - x0
+                        if (!moved && Math.abs(dx) > dp(6)) {
+                            moved = true; v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+                            padLabel.background = Ui.glass(this@MainActivity, 18f, 0xF4)
+                            padLabel.animate().cancel(); padLabel.alpha = 1f; padLabel.visibility = View.VISIBLE
+                        }
+                        if (moved) {
+                            val w = root.width.coerceAtLeast(1)
+                            val next = (start - dx * 100f / w).toInt().coerceIn(0, 25)
+                            if (next != live) {
+                                live = next; applyPagePad(live)
+                                if (live == 0 || live == 25) v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            }
+                            padLabel.text = if (live == 0) "No side padding" else "Side padding · $live%"
+                        }
+                    }
+                    android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                        if (moved) {
+                            prefs.unfoldedPad = live
+                            padLabel.animate().alpha(0f).setStartDelay(500).setDuration(250).withEndAction { padLabel.visibility = View.GONE }.start()
+                        }
+                    }
+                }
+                true
+            }
+            // keep Android's back swipe from grabbing the corner
+            addOnLayoutChangeListener { hv, _, _, _, _, _, _, _, _ -> hv.systemGestureExclusionRects = listOf(android.graphics.Rect(0, 0, hv.width, hv.height)) }
+        }
+        root.addView(padHandle, FrameLayout.LayoutParams(dp(40), dp(64), Gravity.BOTTOM or Gravity.END))
+        padLabel = Ui.text(this, "", 14f, bold = true).apply {
+            gravity = Gravity.CENTER; visibility = View.GONE; elevation = dp(8).toFloat()
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+        }
+        root.addView(padLabel, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
 
         homeWrap = FrameLayout(this).apply { visibility = View.GONE }
         homeBgA = android.widget.ImageView(this).apply { scaleType = android.widget.ImageView.ScaleType.CENTER_CROP }
@@ -438,6 +480,7 @@ class MainActivity : Activity() {
         if (grid != null) rebuildGrid()
         if (sheet != null) closeSheet(animate = false)
         if (findBar.visibility != View.VISIBLE) setMinimized(minimized)
+        applyPagePad()
         refreshTabPill()
         placePill(animate = false)
     }
@@ -485,6 +528,7 @@ class MainActivity : Activity() {
         tabPill.visibility = if (on) View.GONE else View.VISIBLE
         (gecko.layoutParams as FrameLayout.LayoutParams).topMargin = if (on) 0 else statusInset
         gecko.requestLayout()
+        applyPagePad()
         window.insetsController?.let {
             if (on) {
                 it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -1473,6 +1517,23 @@ class MainActivity : Activity() {
                     onSwipe = { history.remove(p.url) }))
             }
         }
+    }
+
+    // ============================================================ side padding when unfolded (like Eggiku's reader padding)
+
+    private lateinit var padHandle: View
+    private lateinit var padLabel: TextView
+
+    private fun applyPagePad(pct: Int = prefs.unfoldedPad) {
+        if (!::padHandle.isInitialized) return
+        val w = root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val on = w >= dp(560) && !fullscreen
+        val side = if (on) w * pct / 100 else 0
+        (gecko.layoutParams as FrameLayout.LayoutParams).apply { leftMargin = side; rightMargin = side }
+        gecko.requestLayout()
+        padHandle.visibility = if (on) View.VISIBLE else View.GONE
+        (padHandle.layoutParams as FrameLayout.LayoutParams).bottomMargin = bottomInset
+        padHandle.requestLayout()
     }
 
     // ============================================================ swipe down to refresh
