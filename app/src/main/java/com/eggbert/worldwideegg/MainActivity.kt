@@ -734,11 +734,11 @@ class MainActivity : Activity() {
                 seen += t.url; rows += Triple("⧉  ${t.label}", "Switch to tab") { hideKeyboard(); select(t) }
             }
             bookmarks.items.filter { match(it) && seen.add(it.url) }.take(3).forEach { p -> rows += Triple("★  ${p.label}", p.url) { hideKeyboard(); load(p.url) } }
-            parked.items.filter { match(it) && seen.add(it.url) }.take(2).forEach { p -> rows += Triple("⏸  ${p.label}", "Parked · " + host(p.url)) { hideKeyboard(); unpark(p) } }
+            parked.items.filter { match(it) && seen.add(it.url) }.take(2).forEach { p -> rows += Triple("⏸  ${p.label}", "Later · " + host(p.url)) { hideKeyboard(); unpark(p) } }
             history.items.asSequence().filter { match(it) && seen.add(it.url) }.take(5).forEach { p -> rows += Triple("↺  ${p.label}", p.url) { hideKeyboard(); load(p.url) } }
         } else {
             bookmarks.items.take(6).forEach { p -> rows += Triple("★  ${p.label}", p.url) { hideKeyboard(); load(p.url) } }
-            parked.items.take(4).forEach { p -> rows += Triple("⏸  ${p.label}", "Parked · " + host(p.url)) { hideKeyboard(); unpark(p) } }
+            parked.items.take(4).forEach { p -> rows += Triple("⏸  ${p.label}", "Later · " + host(p.url)) { hideKeyboard(); unpark(p) } }
         }
         rows.take(12).forEach { (title, sub, act) -> suggestList.addView(row(title, sub) { act() }) }
         if (query.length >= 2 && prefs.suggestions && active?.private != true) {
@@ -871,7 +871,7 @@ class MainActivity : Activity() {
     /** DuckDuckGo-style fire button: closes every tab and wipes history, cookies and site data. */
     private fun confirmFire() {
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("🔥 Burn everything?")
-            .setMessage("Closes all ${tabs.size} tabs and clears history, cookies, site data and cache. You'll be signed out of websites.\n\nPrivacy mode's saved tabs are burned too. Bookmarks, parked tabs, autofill and your settings stay.")
+            .setMessage("Closes all ${tabs.size} tabs and clears history, cookies, site data and cache. You'll be signed out of websites.\n\nPrivacy mode's saved tabs are burned too. Bookmarks, Later tabs, autofill and your settings stay.")
             .setPositiveButton("Burn") { _, _ -> fire() }
             .setNegativeButton("Cancel", null).show()
     }
@@ -903,7 +903,7 @@ class MainActivity : Activity() {
         val old = tabs.filter { it !== active && it.lastUsed < cutoff }
         if (old.isEmpty()) return
         old.forEach { closeTab(it, park = true) }
-        Toast.makeText(this, "Parked ${old.size} old tab${if (old.size == 1) "" else "s"}", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Moved ${old.size} old tab${if (old.size == 1) "" else "s"} to Later", Toast.LENGTH_SHORT).show()
     }
 
     // ---- persistence
@@ -1298,8 +1298,8 @@ class MainActivity : Activity() {
     }
 
     private fun showParked() {
-        showSheet("Parked · ${parked.items.size}") { list ->
-            if (parked.items.isEmpty()) list.addView(Ui.text(this, "Nothing parked. Swipe a tab sideways in the tab view to park it.", 13f, color = Ui.SOFT).apply { setPadding(dp(12), dp(8), dp(12), dp(8)) })
+        showSheet("Later · ${parked.items.size}") { list ->
+            if (parked.items.isEmpty()) list.addView(Ui.text(this, "Nothing in Later. Swipe a tab sideways in the tab view to save it here, or let unused tabs move here on their own.", 13f, color = Ui.SOFT).apply { setPadding(dp(12), dp(8), dp(12), dp(8)) })
             else list.addView(Ui.text(this, "Tap to reopen · swipe to delete", 12f, color = Ui.SOFT).apply { setPadding(dp(12), 0, 0, dp(6)) })
             parked.items.forEach { p ->
                 list.addView(pageRow(Ui.siteBubble(this, p.url, 32), p.label, "${host(p.url)} · ${ago(p.time)}",
@@ -1368,7 +1368,7 @@ class MainActivity : Activity() {
             setPadding(dp(4), 0, 0, dp(4))
             if (privacyMode) { isClickable = true; setOnClickListener { exitPrivacy(locked = false) } }
         })
-        col.addView(Ui.text(this, if (privacyMode) "Tap the title to lock · × to close" else "Tap to open · swipe sideways to park · × to close", 12.5f, color = Ui.SOFT).apply { setPadding(dp(4), 0, 0, dp(12)) })
+        col.addView(Ui.text(this, if (privacyMode) "Tap the title to lock · × to close" else "Tap to open · swipe sideways for Later · × to close", 12.5f, color = Ui.SOFT).apply { setPadding(dp(4), 0, 0, dp(12)) })
 
         val cardViews = HashMap<Long, View>()
         tabs.chunked(cols).forEach { chunk ->
@@ -1442,7 +1442,7 @@ class MainActivity : Activity() {
             setOnClickListener { act() }; Ui.squish(this)
         })
         barBtn("＋ New", 1f) { closeGrid(null); newTab("", select = true) }
-        barBtn("⏸ Parked · ${parked.items.size}", 1.4f) { showParked() }
+        barBtn("⏸ Later · ${parked.items.size}", 1.4f) { showParked() }
         barBtn("Done", 1f) { closeGrid(active) }
         overlay.addView(bar, FrameLayout.LayoutParams(minOf(rootW - dp(24), dp(620)), dp(54), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
             bottomMargin = navInset + dp(10)
@@ -1600,8 +1600,9 @@ class MainActivity : Activity() {
 
     // ============================================================ reader mode
 
-    private fun showReader(t: Tab) {
-        val url = t.url
+    private fun showReader(t: Tab) = showReader(t.url, null)
+
+    private fun showReader(url: String, saved: File?) {
         closeSheet(animate = false)
         val bg = Ui.theme.bg
         val page = FrameLayout(this).apply { setBackgroundColor(bg); isClickable = true; alpha = 0f }
@@ -1642,7 +1643,7 @@ class MainActivity : Activity() {
         page.animate().alpha(1f).setDuration(180).start()
 
         Thread {
-            val art = try { Reader.load(url) } catch (_: Throwable) { null }
+            val art = try { if (saved != null) Reader.readSaved(saved) else Reader.load(url) } catch (_: Throwable) { null }
             main.post {
                 if (sheet !== page) return@post
                 col.removeView(loading)
@@ -1673,7 +1674,7 @@ class MainActivity : Activity() {
                             col.addView(iv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(18) })
                             Thread {
                                 val bmp = try {
-                                    java.net.URL(b.src).openStream().use { ins ->
+                                    (if (b.src.startsWith("file:")) File(java.net.URI(b.src)).inputStream() else java.net.URL(b.src).openStream()).use { ins ->
                                         val bytes = ins.readBytes()
                                         val o = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
                                         android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
@@ -1687,10 +1688,79 @@ class MainActivity : Activity() {
                     }
                 }
                 col.addView(Ui.text(this, "Open the full page ›", 14f, bold = true, color = Ui.ACCENT).apply {
-                    setPadding(0, dp(30), 0, dp(10)); setOnClickListener { closeSheet() }
+                    setPadding(0, dp(30), 0, dp(10))
+                    setOnClickListener { closeSheet(); if (saved != null) load(url) }
                 })
             }
         }.start()
+    }
+
+    // ============================================================ tab reminders
+
+    private fun showRemind(t: Tab) {
+        val url = t.url; val title = t.title.ifBlank { host(url) }
+        val now = java.time.ZonedDateTime.now()
+        val opts = ArrayList<Pair<String, Long>>()
+        opts += "In 1 hour" to now.plusHours(1).toInstant().toEpochMilli()
+        opts += "In 3 hours" to now.plusHours(3).toInstant().toEpochMilli()
+        if (now.hour < 19) opts += "Tonight · 8 PM" to now.withHour(20).withMinute(0).withSecond(0).toInstant().toEpochMilli()
+        opts += "Tomorrow · 9 AM" to now.plusDays(1).withHour(9).withMinute(0).withSecond(0).toInstant().toEpochMilli()
+        val sat = now.with(java.time.temporal.TemporalAdjusters.next(java.time.DayOfWeek.SATURDAY)).withHour(10).withMinute(0).withSecond(0)
+        opts += "This weekend · Sat 10 AM" to sat.toInstant().toEpochMilli()
+        showSheet("Remind me about this") { list ->
+            list.addView(Ui.text(this, title, 14f, color = Ui.SOFT).apply { setPadding(dp(12), 0, dp(12), dp(8)); maxLines = 2 })
+            opts.forEach { (label, at) ->
+                list.addView(pageRow(null, "⏰  $label", "", onClick = { setReminder(url, title, at, label) }, onSwipe = null))
+            }
+            list.addView(pageRow(null, "📅  Pick a day and time…", "", onClick = {
+                android.app.DatePickerDialog(this, { _, y, m, d ->
+                    android.app.TimePickerDialog(this, { _, hh, mm ->
+                        val at = java.time.ZonedDateTime.of(y, m + 1, d, hh, mm, 0, 0, java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+                        setReminder(url, title, at, java.time.Instant.ofEpochMilli(at).atZone(java.time.ZoneId.systemDefault()).format(java.time.format.DateTimeFormatter.ofPattern("EEE MMM d · h:mm a")))
+                    }, 9, 0, false).show()
+                }, now.year, now.monthValue - 1, now.dayOfMonth).show()
+            }, onSwipe = null))
+            val upcoming = Reminders.all(this)
+            if (upcoming.isNotEmpty()) {
+                section(list, "COMING UP · SWIPE TO CANCEL")
+                upcoming.forEach { r ->
+                    val whenText = java.time.Instant.ofEpochMilli(r.at).atZone(java.time.ZoneId.systemDefault()).format(java.time.format.DateTimeFormatter.ofPattern("EEE MMM d · h:mm a"))
+                    list.addView(pageRow(Ui.siteBubble(this, r.url, 32), r.title.ifBlank { host(r.url) }, whenText,
+                        onClick = { closeSheet(); load(r.url) }, onSwipe = { Reminders.cancel(this, r.id) }))
+                }
+            }
+        }
+    }
+
+    private fun setReminder(url: String, title: String, at: Long, label: String) {
+        if (at <= System.currentTimeMillis()) { toast("Pick a time that hasn't passed"); return }
+        Reminders.add(this, url, title, at)
+        prefs.askedNotify = false; askNotifyOnce()
+        closeSheet(); toast("⏰ Reminder set · $label")
+    }
+
+    // ============================================================ saved for offline
+
+    private fun saveOffline(t: Tab) {
+        val url = t.url
+        closeSheet()
+        toast("Saving for offline…")
+        Thread {
+            val a = try { Reader.saveOffline(this, url) } catch (_: Throwable) { null }
+            main.post { toast(if (a != null) "📥 Saved · read it any time in ⋯ › Offline" else "Couldn't save this page for offline. It works best on articles.") }
+        }.start()
+    }
+
+    private fun showOffline() {
+        val items = Reader.saved(this)
+        showSheet("Offline · ${items.size}") { list ->
+            if (items.isEmpty()) list.addView(Ui.text(this, "Nothing saved yet. On an article, tap ⋯ › Save offline and it'll open here even with no signal.", 13f, color = Ui.SOFT).apply { setPadding(dp(12), dp(8), dp(12), dp(8)) })
+            else list.addView(Ui.text(this, "Tap to read · swipe to delete", 12f, color = Ui.SOFT).apply { setPadding(dp(12), 0, 0, dp(6)) })
+            items.forEach { sv ->
+                list.addView(pageRow(Ui.siteBubble(this, sv.url, 32), sv.title.ifBlank { host(sv.url) }, "${sv.site} · ${sv.minutes} min · saved ${ago(sv.time)}",
+                    onClick = { showReader(sv.url, sv.dir) }, onSwipe = { sv.dir.deleteRecursively() }))
+            }
+        }
     }
 
     private fun askNotifyOnce() {
@@ -1911,6 +1981,7 @@ class MainActivity : Activity() {
             rows += "⇪   Share" to { closeSheet(); share(t.url); Unit }
             rows += "▭   ${if (t.desktop) "Mobile site" else "Desktop site"}" to { closeSheet(); toggleDesktop(t); Unit }
             rows += "📖   Reader mode" to { showReader(t); Unit }
+            rows += "⏰   Remind me" to { showRemind(t); Unit }
         }
         rows += "🕶   ${if (privacyMode) "Lock privacy" else "Privacy"}" to { closeSheet(); togglePrivacy(); Unit }
         rows.forEach { (label, act) ->
@@ -1973,7 +2044,10 @@ class MainActivity : Activity() {
                 acts += Triple("⌂", "Home screen") { closeSheet(); addShortcut(t) }
                 acts += Triple("⎙", "Save PDF") { closeSheet(); savePdf(t) }
                 acts += Triple("📖", "Reader") { showReader(t!!) }
+                acts += Triple("⏰", "Remind me") { showRemind(t!!) }
+                acts += Triple("📥", "Save offline") { saveOffline(t!!) }
             }
+            acts += Triple("📚", "Offline") { showOffline() }
             acts += Triple("✨", "Autofill") { showAutofill() }
             acts += Triple("⇩", "Downloads") {
                 closeSheet()
@@ -2033,7 +2107,7 @@ class MainActivity : Activity() {
             list.addView(chips(listOf("on" to "On", "off" to "Off"), if (prefs.gpc) "on" else "off") {
                 prefs.gpc = it == "on"; Gecko.applyPrivacy(this); showFullMenu(false)
             })
-            section(list, "AUTO-PARK UNUSED TABS")
+            section(list, "MOVE UNUSED TABS TO LATER AFTER")
             list.addView(chips(listOf("3" to "3 days", "7" to "7 days", "14" to "14 days", "30" to "30 days", "0" to "Never"),
                 prefs.autoParkDays.toString()) { prefs.autoParkDays = it.toInt(); showFullMenu(false) })
             val siteHost = t?.url?.let { host(it) } ?: ""
@@ -2717,7 +2791,7 @@ class MainActivity : Activity() {
                 setPadding(0, dp(8), 0, dp(8)); isClickable = true
             }
             head.addView(jumpLabel)
-            if (parked.items.isNotEmpty()) head.addView(Ui.text(this, "⏸ Parked · ${parked.items.size}", 13f, bold = true).apply {
+            if (parked.items.isNotEmpty()) head.addView(Ui.text(this, "⏸ Later · ${parked.items.size}", 13f, bold = true).apply {
                 background = Ui.chip(this@MainActivity); setPadding(dp(12), dp(7), dp(12), dp(7))
                 setOnClickListener { showParked() }
             })
@@ -3007,8 +3081,8 @@ class MainActivity : Activity() {
             val c = glanceCard("PARKED & DOWNLOADS", "Downloads" to {
                 try { startActivity(Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Exception) { }
             })
-            if (parked.items.isEmpty()) glanceLine(c, "No parked tabs", "Swipe a tab sideways in the tab view to park it.")
-            parked.items.take(3).forEach { p -> glanceLine(c, p.label, "${host(p.url)} · parked ${ago(p.time)}") { showGlance(false); parked.remove(p.url); active?.title = p.title; load(p.url) } }
+            if (parked.items.isEmpty()) glanceLine(c, "Nothing in Later", "Swipe a tab sideways in the tab view to save it for later.")
+            parked.items.take(3).forEach { p -> glanceLine(c, p.label, "${host(p.url)} · saved ${ago(p.time)}") { showGlance(false); parked.remove(p.url); active?.title = p.title; load(p.url) } }
             cards += c
         }
 
