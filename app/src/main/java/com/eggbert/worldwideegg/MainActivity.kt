@@ -1220,6 +1220,7 @@ class MainActivity : Activity() {
         val t = active
         when {
             fullscreen -> t?.session?.exitFullScreen()
+            sheet != null && settingsParent != null -> settingsParent!!.invoke()
             sheet != null -> closeSheet()
             findBar.visibility == View.VISIBLE -> closeFind()
             grid != null -> closeGrid(active)
@@ -1305,6 +1306,7 @@ class MainActivity : Activity() {
     }
 
     private fun closeSheet(animate: Boolean = true) {
+        settingsParent = null
         val s = sheet ?: return
         sheet = null
         if (!animate) { root.removeView(s); return }
@@ -2226,99 +2228,267 @@ class MainActivity : Activity() {
                 list.addView(r)
             }
 
-            if (page) {
-                val n = t!!.blocked.size
-                list.addView(Ui.text(this, if (n == 0) "🛡  No trackers caught on this page" else "🛡  Blocked $n tracker${if (n == 1) "" else "s"} on this page", 14f, bold = n > 0).apply {
-                    setPadding(dp(14), dp(10), dp(14), dp(4))
-                    if (n > 0) { isClickable = true; setOnClickListener { toast(t.blocked.sorted().take(12).joinToString(", ") + if (n > 12) "…" else "") } }
-                })
-                list.addView(Ui.text(this, "Counts Firefox's tracking protection. uBlock Origin blocks more on top.", 12f, color = Ui.SOFT).apply { setPadding(dp(14), 0, dp(14), dp(6)) })
-            }
+            // protection at a glance, then the way into Settings
+            list.addView(protectionCard(t))
+            list.addView(settingsRow("⚙", Color.parseColor("#6A5A60"), "Settings", "Search, pages, privacy, look & feel, and more") { showSettings() })
+        }
+    }
 
-            // settings that change right here
-            section(list, "SEARCH")
-            list.addView(chips(Prefs.engineNames.toList(), prefs.engine) {
-                prefs.engine = it; refreshBar(); refreshHome(); showFullMenu(false)
-            })
-            section(list, "DARK MODE")
-            list.addView(chips(listOf("dark" to "Dark sites", "force" to "Force every site dark", "off" to "Off"), prefs.darkMode) {
-                prefs.darkMode = it; Gecko.applyDarkMode(this)
-                toast(when (it) { "force" -> "Darkening every site (Dark Reader)"; "dark" -> "Sites with a dark mode will use it"; else -> "Dark mode off" })
-                showFullMenu(false)
-            })
-            section(list, "AD & TRACKER BLOCKER")
-            list.addView(chips(listOf("on" to "On · uBlock Origin", "off" to "Off"), if (prefs.adBlock) "on" else "off") {
-                prefs.adBlock = it == "on"; Gecko.syncAdBlock(this); showFullMenu(false)
-            })
-            section(list, "TRACKING PROTECTION")
-            list.addView(chips(listOf("standard" to "Standard", "strict" to "Strict · blocks more"), if (prefs.strictTracking) "strict" else "standard") {
-                prefs.strictTracking = it == "strict"; Gecko.applyPrivacy(this)
-                toast(if (prefs.strictTracking) "Strict on · if a site breaks, switch back to Standard" else "Standard tracking protection"); showFullMenu(false)
-            })
-            section(list, "GLOBAL PRIVACY CONTROL · ASK SITES NOT TO SELL YOUR DATA")
-            list.addView(chips(listOf("on" to "On", "off" to "Off"), if (prefs.gpc) "on" else "off") {
-                prefs.gpc = it == "on"; Gecko.applyPrivacy(this); showFullMenu(false)
-            })
-            section(list, "MOVE UNUSED TABS TO LATER AFTER")
-            list.addView(chips(listOf("3" to "3 days", "7" to "7 days", "14" to "14 days", "30" to "30 days", "0" to "Never"),
-                prefs.autoParkDays.toString()) { prefs.autoParkDays = it.toInt(); showFullMenu(false) })
-            val siteHost = t?.url?.let { host(it) } ?: ""
-            if (siteHost.isNotBlank()) {
-                section(list, "TEXT SIZE · ${siteHost.uppercase()} ONLY")
-                list.addView(chips(listOf("-1" to "Same as usual", "85" to "Small", "100" to "Normal", "115" to "Large", "130" to "Larger", "150" to "Huge"), prefs.site("text", siteHost).toString()) {
-                    prefs.setSite("text", siteHost, it.toInt()); applySite(); showFullMenu(false)
-                })
-            }
-            section(list, "COOKIE POP-UPS")
-            list.addView(chips(listOf("on" to "Decline them for me", "off" to "Leave them"), if (prefs.cookieDecline) "on" else "off") {
-                prefs.cookieDecline = it == "on"; Gecko.syncExtensions(this); showFullMenu(false)
-            })
-            section(list, "TEXT SIZE")
-            list.addView(chips(listOf("85" to "Small", "100" to "Normal", "115" to "Large", "130" to "Larger", "150" to "Huge"), prefs.textSize.toString()) {
-                prefs.textSize = it.toInt(); applySite(); showFullMenu(false)
-            })
-            section(list, "SEARCH SUGGESTIONS")
-            list.addView(chips(listOf("on" to "On", "off" to "Off"), if (prefs.suggestions) "on" else "off") { prefs.suggestions = it == "on"; showFullMenu(false) })
-            section(list, "HOME BACKGROUND")
-            list.addView(chips(listOf("photos" to "📷 My photos", "glow" to "Theme glow", "plain" to "Plain"), prefs.homeBg) {
-                if (it == "photos" && bgPhotos().isEmpty()) { closeSheet(); pickBackgroundPhotos() }
-                else { prefs.homeBg = it; applyHomeBackground(); if (homeWrap.visibility == View.VISIBLE) nextBackground(false); showFullMenu(false) }
-            })
-            if (prefs.homeBg == "photos") {
-                val n = bgPhotos().size
-                list.addView(chips(listOf("15" to "Every 15s", "60" to "Every minute", "300" to "Every 5 min", "0" to "Each visit"), prefs.bgInterval.toString()) {
-                    prefs.bgInterval = it.toInt(); scheduleBg(); showFullMenu(false)
-                })
-                list.addView(chips(listOf("manage" to "🖼 Adjust photos ($n)", "add" to "＋ Add", "clear" to "Remove all"), "") {
-                    if (it == "manage") showPhotoManager()
-                    else if (it == "add") { closeSheet(); pickBackgroundPhotos() }
-                    else { bgPhotos().forEach { f -> f.delete() }; prefs.homeBg = "glow"; applyHomeBackground(); showFullMenu(false) }
-                })
-            }
-            section(list, "THEME")
-            list.addView(themePicker())
+    // ============================================================ settings (own page, grouped)
 
-            section(list, "AUTOFILL · NAME, EMAIL, ADDRESS")
-            list.addView(chips(listOf("on" to "On", "off" to "Off", "edit" to "✨ My info (${Autofill.load().size})"), if (Autofill.enabled) "on" else "off") {
-                if (it == "edit") showAutofill() else { Autofill.enabled = it == "on"; if (it == "off") hideFillStrip(); showFullMenu(false) }
-            })
-            section(list, "MORE")
-            list.addView(chips(listOf("default" to "★ Make default browser", "import" to "⇩ Import", "clear" to "⌫ Clear site data", "update" to "⬆ Updates · b${Updater.installedBuild(this)}"), "") {
-                when (it) {
-                    "import" -> { closeSheet(); pickImport() }
-                    "default" -> try {
-                        val rm = getSystemService(android.app.role.RoleManager::class.java)
-                        if (rm.isRoleHeld(android.app.role.RoleManager.ROLE_BROWSER)) toast("Connectable is already your default browser")
-                        else startActivityForResult(rm.createRequestRoleIntent(android.app.role.RoleManager.ROLE_BROWSER), 14)
-                    } catch (_: Exception) { startActivity(Intent(android.provider.Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)) }
-                    "clear" -> AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Clear cookies and site data?")
-                        .setMessage("You'll be signed out of websites. Bookmarks, history and tabs stay.")
-                        .setPositiveButton("Clear") { _, _ -> runtime.storageController.clearData(StorageController.ClearFlags.ALL); toast("Cleared") }
-                        .setNegativeButton("Cancel", null).show()
-                    "update" -> checkUpdateNow()
-                }
+    private class Cat(val id: String, val icon: String, val color: Int, val title: String, val keywords: String, val summary: () -> String)
+
+    /** Back from a settings group goes to the settings list, not out of settings. */
+    private var settingsParent: (() -> Unit)? = null
+
+    private fun cats(): List<Cat> {
+        val t = active
+        val siteHost = t?.url?.let { host(it) } ?: ""
+        return listOf(
+            Cat("search", "⌕", Color.parseColor("#5B6FA8"), "Search", "search engine google bing duckduckgo suggestions") {
+                "${prefs.engineName} · suggestions ${if (prefs.suggestions) "on" else "off"}"
+            },
+            Cat("pages", "▤", Color.parseColor("#4F8A7E"), "Pages", "dark mode text size reader padding unfolded zoom font") {
+                listOf(when (prefs.darkMode) { "force" -> "Force dark"; "dark" -> "Dark sites"; else -> "Dark off" }, "text ${prefs.textSize}%",
+                    if (siteHost.isNotBlank() && prefs.site("text", siteHost) > 0) "$siteHost ${prefs.site("text", siteHost)}%" else "", "side padding ${prefs.unfoldedPad}%")
+                    .filter { it.isNotBlank() }.joinToString(" · ")
+            },
+            Cat("tabs", "⧉", Color.parseColor("#A0703A"), "Tabs & reminders", "tabs later parked reminders remind offline saved auto park") {
+                val r = Reminders.all(this).size
+                "Later after " + (if (prefs.autoParkDays == 0) "never" else "${prefs.autoParkDays} days") + " · $r reminder${if (r == 1) "" else "s"} · ${parked.items.size} in Later"
+            },
+            Cat("privacy", "🔒", Color.parseColor("#B04A5A"), "Privacy & security", "privacy blocker ublock ads trackers tracking protection strict cookies cookie pop-ups gpc clear data fire history") {
+                listOf(if (prefs.adBlock) "uBlock on" else "Blocker off", if (prefs.strictTracking) "Strict" else "Standard", if (prefs.cookieDecline) "cookie pop-ups declined" else "").filter { it.isNotBlank() }.joinToString(" · ")
+            },
+            Cat("autofill", "✨", Color.parseColor("#7A5AA0"), "Passwords & autofill", "autofill name email address passwords logins") {
+                (if (Autofill.enabled) "On" else "Off") + " · ${Autofill.load().size} saved"
+            },
+            Cat("look", "🎨", Color.parseColor("#C0606E"), "Look & feel", "theme studio colors menu style arc pop-over home background photos wallpaper glass") {
+                listOf("Theme: ${Ui.theme.name}", "menu: " + when (prefs.menuStyle) { "arc" -> "thumb arc"; "pop" -> "corner pop-over"; else -> "full panel" },
+                    when (prefs.homeBg) { "photos" -> "photos"; "glow" -> "glow"; else -> "plain" }).joinToString(" · ")
+            },
+            Cat("app", "⇩", Color.parseColor("#5A6470"), "Import, downloads & updates", "import edge chrome bookmarks default browser downloads updates version build") {
+                "Build ${Updater.installedBuild(this)}" + (if (isDefaultBrowser()) " · default browser ✓" else "")
+            },
+        )
+    }
+
+    private fun isDefaultBrowser(): Boolean = try {
+        getSystemService(android.app.role.RoleManager::class.java).isRoleHeld(android.app.role.RoleManager.ROLE_BROWSER)
+    } catch (_: Exception) { false }
+
+    private fun settingsRow(icon: String, color: Int, title: String, sub: String, onClick: () -> Unit): View {
+        val r = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; isClickable = true
+            background = Ui.chip(this@MainActivity, radiusDp = 20f)
+            setPadding(dp(12), dp(10), dp(14), dp(10))
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(6), dp(4), dp(6), dp(4)) }
+            setOnClickListener { onClick() }
+        }
+        r.addView(Ui.text(this, icon, 18f, bold = true, color = Color.WHITE).apply {
+            gravity = Gravity.CENTER; setShadowLayer(0f, 0f, 0f, 0)
+            background = android.graphics.drawable.GradientDrawable().apply { cornerRadius = dp(13).toFloat(); setColor(color) }
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
+        })
+        val txt = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, dp(8), 0)
+            layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+        }
+        txt.addView(Ui.text(this, title, 16f, bold = true))
+        if (sub.isNotBlank()) txt.addView(Ui.text(this, sub, 12.5f, color = Ui.SOFT).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(0, dp(2), 0, 0) })
+        r.addView(txt)
+        r.addView(Ui.text(this, "›", 20f, color = Ui.SOFT))
+        Ui.squish(r)
+        return r
+    }
+
+    private fun protectionCard(t: Tab?): View {
+        val page = t != null && t.url.isNotBlank()
+        val n = t?.blocked?.size ?: 0
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = dp(20).toFloat(); setColor((Ui.ACCENT and 0x00FFFFFF) or 0x29000000); setStroke(dp(1), (Ui.ACCENT and 0x00FFFFFF) or 0x73000000)
+            }
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(6), dp(8), dp(6), dp(4)) }
+            if (n > 0) { isClickable = true; setOnClickListener { toast(t!!.blocked.sorted().take(12).joinToString(", ") + if (n > 12) "…" else "") } }
+        }
+        card.addView(Ui.text(this, "🛡", 22f))
+        val txt = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, 0, 0) }
+        txt.addView(Ui.text(this, when {
+            !page -> "Protected"
+            n == 0 -> "Protected · no trackers caught here"
+            else -> "Protected · $n tracker${if (n == 1) "" else "s"} blocked here"
+        }, 15f, bold = true))
+        txt.addView(Ui.text(this, listOf(if (prefs.adBlock) "uBlock Origin on" else "Ad blocker off",
+            if (prefs.strictTracking) "Strict tracking protection" else "Standard tracking protection").joinToString(" · "), 12.5f, color = Ui.SOFT).apply { setPadding(0, dp(2), 0, 0) })
+        card.addView(txt)
+        return card
+    }
+
+    private fun showSettings(animate: Boolean = true, query: String = "") {
+        showSheet("Settings", animate = animate) { list ->
+            val box = android.widget.EditText(this).apply {
+                hint = "🔍  Search settings"; setText(query); isSingleLine = true; textSize = 15f
+                setTextColor(Ui.TEXT); setHintTextColor(Ui.SOFT); typeface = Ui.typeface(false)
+                background = Ui.chip(this@MainActivity, radiusDp = 23f); setPadding(dp(18), dp(12), dp(18), dp(12))
+                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(6), 0, dp(6), dp(4)) }
+            }
+            list.addView(box)
+            list.addView(protectionCard(active))
+            val holder = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            list.addView(holder)
+            fun fillCats(q: String) {
+                holder.removeAllViews()
+                val words = q.lowercase().split(' ').filter { it.isNotBlank() }
+                val all = cats()
+                val shown = if (words.isEmpty()) all else all.filter { c -> words.all { w -> (c.title + " " + c.keywords).lowercase().contains(w) } }
+                if (words.isEmpty()) {
+                    val groups = listOf("BROWSING" to listOf("search", "pages", "tabs"), "YOU" to listOf("privacy", "autofill", "look"), "APP" to listOf("app"))
+                    groups.forEach { (label, ids) ->
+                        section(holder, label)
+                        all.filter { it.id in ids }.forEach { c -> holder.addView(settingsRow(c.icon, c.color, c.title, c.summary()) { showSettingsCat(c.id) }) }
+                    }
+                } else if (shown.isEmpty()) {
+                    holder.addView(Ui.text(this, "Nothing matches “$q”", 14f, color = Ui.SOFT).apply { setPadding(dp(14), dp(14), dp(14), dp(8)) })
+                } else shown.forEach { c -> holder.addView(settingsRow(c.icon, c.color, c.title, c.summary()) { showSettingsCat(c.id) }) }
+            }
+            fillCats(query)
+            box.addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(a: CharSequence?, b: Int, c: Int, d: Int) {}
+                override fun onTextChanged(a: CharSequence?, b: Int, c: Int, d: Int) {}
+                override fun afterTextChanged(e: android.text.Editable?) { fillCats(e?.toString() ?: "") }
             })
         }
+    }
+
+    private fun showSettingsCat(id: String, animate: Boolean = true) {
+        val c = cats().firstOrNull { it.id == id } ?: return
+        val t = active
+        val again = { showSettingsCat(id, false) }
+        showSheet(c.title, action = "‹ Settings" to { showSettings(false) }, animate = animate) { list ->
+            when (id) {
+                "search" -> {
+                    section(list, "SEARCH ENGINE")
+                    list.addView(chips(Prefs.engineNames.toList(), prefs.engine) { prefs.engine = it; refreshBar(); refreshHome(); again() })
+                    section(list, "SEARCH SUGGESTIONS")
+                    list.addView(chips(listOf("on" to "On", "off" to "Off"), if (prefs.suggestions) "on" else "off") { prefs.suggestions = it == "on"; again() })
+                }
+                "pages" -> {
+                    section(list, "DARK MODE")
+                    list.addView(chips(listOf("dark" to "Dark sites", "force" to "Force every site dark", "off" to "Off"), prefs.darkMode) {
+                        prefs.darkMode = it; Gecko.applyDarkMode(this)
+                        toast(when (it) { "force" -> "Darkening every site (Dark Reader)"; "dark" -> "Sites with a dark mode will use it"; else -> "Dark mode off" })
+                        again()
+                    })
+                    section(list, "TEXT SIZE · EVERY SITE")
+                    list.addView(chips(listOf("85" to "Small", "100" to "Normal", "115" to "Large", "130" to "Larger", "150" to "Huge"), prefs.textSize.toString()) {
+                        prefs.textSize = it.toInt(); applySite(); again()
+                    })
+                    val siteHost = t?.url?.let { host(it) } ?: ""
+                    if (siteHost.isNotBlank()) {
+                        section(list, "TEXT SIZE · ${siteHost.uppercase()} ONLY")
+                        list.addView(chips(listOf("-1" to "Same as usual", "85" to "Small", "100" to "Normal", "115" to "Large", "130" to "Larger", "150" to "Huge"), prefs.site("text", siteHost).toString()) {
+                            prefs.setSite("text", siteHost, it.toInt()); applySite(); again()
+                        })
+                    }
+                    section(list, "SIDE PADDING WHEN UNFOLDED")
+                    list.addView(chips(listOf("0" to "None", "5" to "5%", "10" to "10%", "15" to "15%", "20" to "20%", "25" to "25%"), prefs.unfoldedPad.toString()) {
+                        prefs.unfoldedPad = it.toInt(); applyPagePad(); again()
+                    })
+                    list.addView(Ui.text(this, "Or drag the bottom-right corner of a page while unfolded. Each site remembers its own.", 12f, color = Ui.SOFT).apply { setPadding(dp(14), 0, dp(14), dp(6)) })
+                    section(list, "READER MODE TEXT")
+                    list.addView(chips(listOf("16" to "Small", "19" to "Normal", "22" to "Large", "26" to "Huge"), prefs.readerSize.toString()) { prefs.readerSize = it.toInt(); again() })
+                }
+                "tabs" -> {
+                    section(list, "MOVE UNUSED TABS TO LATER AFTER")
+                    list.addView(chips(listOf("3" to "3 days", "7" to "7 days", "14" to "14 days", "30" to "30 days", "0" to "Never"),
+                        prefs.autoParkDays.toString()) { prefs.autoParkDays = it.toInt(); again() })
+                    list.addView(settingsRow("⏸", Color.parseColor("#A0703A"), "Later", "${parked.items.size} saved tab${if (parked.items.size == 1) "" else "s"}") { showParked() })
+                    list.addView(settingsRow("📚", Color.parseColor("#4F8A7E"), "Offline", "${Reader.saved(this).size} saved article${if (Reader.saved(this).size == 1) "" else "s"}") { showOffline() })
+                    val ups = Reminders.all(this)
+                    section(list, if (ups.isEmpty()) "REMINDERS" else "REMINDERS · SWIPE TO CANCEL")
+                    if (ups.isEmpty()) list.addView(Ui.text(this, "None set. On a page, tap ⋯ › ⏰ Remind me.", 13f, color = Ui.SOFT).apply { setPadding(dp(14), 0, dp(14), dp(8)) })
+                    ups.forEach { r ->
+                        val whenText = java.time.Instant.ofEpochMilli(r.at).atZone(java.time.ZoneId.systemDefault()).format(java.time.format.DateTimeFormatter.ofPattern("EEE MMM d · h:mm a"))
+                        list.addView(pageRow(Ui.siteBubble(this, r.url, 32), r.title.ifBlank { host(r.url) }, whenText,
+                            onClick = { closeSheet(); load(r.url) }, onSwipe = { Reminders.cancel(this, r.id) }))
+                    }
+                }
+                "privacy" -> {
+                    section(list, "AD & TRACKER BLOCKER")
+                    list.addView(chips(listOf("on" to "On · uBlock Origin", "off" to "Off"), if (prefs.adBlock) "on" else "off") {
+                        prefs.adBlock = it == "on"; Gecko.syncAdBlock(this); again()
+                    })
+                    section(list, "TRACKING PROTECTION")
+                    list.addView(chips(listOf("standard" to "Standard", "strict" to "Strict · blocks more"), if (prefs.strictTracking) "strict" else "standard") {
+                        prefs.strictTracking = it == "strict"; Gecko.applyPrivacy(this)
+                        toast(if (prefs.strictTracking) "Strict on · if a site breaks, switch back to Standard" else "Standard tracking protection"); again()
+                    })
+                    section(list, "COOKIE POP-UPS")
+                    list.addView(chips(listOf("on" to "Decline them for me", "off" to "Leave them"), if (prefs.cookieDecline) "on" else "off") {
+                        prefs.cookieDecline = it == "on"; Gecko.syncExtensions(this); again()
+                    })
+                    section(list, "ASK SITES NOT TO SELL MY DATA")
+                    list.addView(chips(listOf("on" to "On", "off" to "Off"), if (prefs.gpc) "on" else "off") { prefs.gpc = it == "on"; Gecko.applyPrivacy(this); again() })
+                    section(list, "YOUR DATA")
+                    list.addView(settingsRow("↺", Color.parseColor("#5A6470"), "History", "See or clear what you've visited") { showHistory() })
+                    list.addView(settingsRow("⌫", Color.parseColor("#B04A5A"), "Clear cookies & site data", "Signs you out of websites") {
+                        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Clear cookies and site data?")
+                            .setMessage("You'll be signed out of websites. Bookmarks, history and tabs stay.")
+                            .setPositiveButton("Clear") { _, _ -> runtime.storageController.clearData(StorageController.ClearFlags.ALL); toast("Cleared") }
+                            .setNegativeButton("Cancel", null).show()
+                    })
+                    list.addView(settingsRow("🔥", Color.parseColor("#C0602E"), "Fire", "Close every tab and wipe everything at once") { closeSheet(); confirmFire() })
+                }
+                "autofill" -> {
+                    section(list, "AUTOFILL · NAME, EMAIL, ADDRESS")
+                    list.addView(chips(listOf("on" to "On", "off" to "Off"), if (Autofill.enabled) "on" else "off") {
+                        Autofill.enabled = it == "on"; if (it == "off") hideFillStrip(); again()
+                    })
+                    list.addView(settingsRow("✨", Color.parseColor("#7A5AA0"), "My info", "${Autofill.load().size} saved") { showAutofill() })
+                }
+                "look" -> {
+                    section(list, "THEME")
+                    list.addView(themePicker())
+                    section(list, "WHAT ⋯ OPENS")
+                    list.addView(chips(listOf("sheet" to "Full panel", "arc" to "Thumb arc", "pop" to "Corner pop-over"), prefs.menuStyle) { prefs.menuStyle = it; again() })
+                    section(list, "HOME BACKGROUND")
+                    list.addView(chips(listOf("photos" to "📷 My photos", "glow" to "Theme glow", "plain" to "Plain"), prefs.homeBg) {
+                        if (it == "photos" && bgPhotos().isEmpty()) { closeSheet(); pickBackgroundPhotos() }
+                        else { prefs.homeBg = it; applyHomeBackground(); if (homeWrap.visibility == View.VISIBLE) nextBackground(false); again() }
+                    })
+                    if (prefs.homeBg == "photos") {
+                        val n = bgPhotos().size
+                        list.addView(chips(listOf("15" to "Every 15s", "60" to "Every minute", "300" to "Every 5 min", "0" to "Each visit"), prefs.bgInterval.toString()) {
+                            prefs.bgInterval = it.toInt(); scheduleBg(); again()
+                        })
+                        list.addView(chips(listOf("manage" to "🖼 Adjust photos ($n)", "add" to "＋ Add", "clear" to "Remove all"), "") {
+                            if (it == "manage") showPhotoManager()
+                            else if (it == "add") { closeSheet(); pickBackgroundPhotos() }
+                            else { bgPhotos().forEach { f -> f.delete() }; prefs.homeBg = "glow"; applyHomeBackground(); again() }
+                        })
+                    }
+                }
+                "app" -> {
+                    list.addView(settingsRow("★", Color.parseColor("#A0703A"), if (isDefaultBrowser()) "Default browser ✓" else "Make default browser", "Links from other apps open here") {
+                        try {
+                            val rm = getSystemService(android.app.role.RoleManager::class.java)
+                            if (rm.isRoleHeld(android.app.role.RoleManager.ROLE_BROWSER)) toast("Connectable is already your default browser")
+                            else startActivityForResult(rm.createRequestRoleIntent(android.app.role.RoleManager.ROLE_BROWSER), 14)
+                        } catch (_: Exception) { startActivity(Intent(android.provider.Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)) }
+                    })
+                    list.addView(settingsRow("⇩", Color.parseColor("#5B6FA8"), "Import", "Bookmarks and history from Edge or Chrome") { closeSheet(); pickImport() })
+                    list.addView(settingsRow("⬇", Color.parseColor("#4F8A7E"), "Downloads", "Files you've saved") {
+                        closeSheet()
+                        try { startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Exception) { toast("No downloads app found") }
+                    })
+                    list.addView(settingsRow("⬆", Color.parseColor("#5A6470"), "Updates", "You're on build ${Updater.installedBuild(this)} · tap to check") { checkUpdateNow() })
+                }
+            }
+        }
+        settingsParent = { showSettings(false) }
     }
 
     /** A horizontally scrolling row of chips; the selected one is highlighted. */
@@ -2350,7 +2520,7 @@ class MainActivity : Activity() {
                 (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
                 setOnClickListener {
                     prefs.themeId = th.id; Ui.theme = th
-                    skin(); refreshBar(); refreshTabPill(); refreshHome(); showFullMenu(false)
+                    skin(); refreshBar(); refreshTabPill(); refreshHome(); showSettingsCat("look", false)
                 }
             })
         }
@@ -2903,7 +3073,7 @@ class MainActivity : Activity() {
                 prefs.homeBg = "photos"
                 toast("Added $n photo${if (n == 1) "" else "s"} to your home screen")
                 if (homeWrap.visibility == View.VISIBLE) nextBackground(animate = true) else applyHomeBackground()
-                if (sheet != null) showFullMenu(false)
+                if (sheet != null) showSettingsCat("look", false)
             }
         }.start()
     }
