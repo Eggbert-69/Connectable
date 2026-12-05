@@ -78,6 +78,24 @@
             </intent-filter>
         </receiver>
         <receiver
+            android:name=".TabsWidget"
+            android:exported="true"
+            android:label="Connectable tabs">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/tabs_widget_info" />
+        </receiver>
+        <receiver
+            android:name=".GlanceWidget"
+            android:exported="true"
+            android:label="Connectable glance">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/glance_widget_info" />
+        </receiver>
+        <receiver
             android:name=".SearchWidget"
             android:exported="true"
             android:label="Connectable search">

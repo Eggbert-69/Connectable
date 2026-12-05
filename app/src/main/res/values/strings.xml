@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="widget_desc">Search bar and your top sites. Stretch it taller for recent pages.</string>
+    <string name="tabs_widget_desc">Your open tabs, one tap to jump back in.</string>
+    <string name="glance_widget_desc">Weather, Claude Duet, reminders and your Later pile.</string>
 </resources>

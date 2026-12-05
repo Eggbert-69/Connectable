@@ -128,6 +128,9 @@ class Tab(var url: String, var title: String = "", var lastUsed: Long = System.c
     var thumb: android.graphics.Bitmap? = null
     var private = false
     var secure = true
+    /** Page language the engine detected, for Translate. */
+    var pageLang: String? = null
+    var translated = false
     /** Tracker sites blocked on the current page. */
     val blocked = HashSet<String>()
 

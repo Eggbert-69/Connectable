@@ -107,7 +107,7 @@ class SearchWidget : AppWidgetProvider() {
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
 
         /** The same coloured letter bubble the app uses for sites, drawn as a picture. */
-        private fun bubble(url: String, px: Int): Bitmap {
+        internal fun bubble(url: String, px: Int): Bitmap {
             val h = host(url)
             val letter = h.firstOrNull { it.isLetterOrDigit() }?.uppercaseChar()?.toString() ?: "•"
             val hues = intArrayOf(0xFFB5643C.toInt(), 0xFF8A6A2E.toInt(), 0xFF5F7A3E.toInt(), 0xFF3E6F6A.toInt(),

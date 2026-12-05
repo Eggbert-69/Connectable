@@ -201,6 +201,7 @@ class MainActivity : Activity() {
         super.onPause()
         if (started) { saveTabs(); if (privacyMode) savePrivacyTabs() }
         SearchWidget.refresh(this)
+        ListWidget.refresh(this)
     }
 
     override fun onStop() {
@@ -237,6 +238,13 @@ class MainActivity : Activity() {
 
     private fun handleIntent(i: Intent?): Boolean {
         i ?: return false
+        if (i.action == ListWidget.ACTION_OPEN_TAB) {
+            val u = i.getStringExtra("url") ?: return false
+            closeSheet(animate = false)
+            val hit = tabs.firstOrNull { it.url == u && !it.private }
+            if (hit != null) select(hit) else newTab(u, select = true)
+            return true
+        }
         if (i.action == SearchWidget.ACTION_SEARCH) {
             // from the home-screen widget: straight to a fresh search with the keyboard up
             closeSheet(animate = false)
@@ -282,6 +290,23 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER; visibility = View.GONE; elevation = dp(8).toFloat()
         }
         root.addView(pullDot, FrameLayout.LayoutParams(dp(46), dp(46), Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+        // right-hand pane for split view (unfolded only)
+        gecko2 = GeckoView(this).apply { visibility = View.GONE }
+        root.addView(gecko2, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        splitBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; visibility = View.GONE; elevation = dp(10).toFloat()
+            background = Ui.glass(this@MainActivity, 20f, 0xF4); setPadding(dp(4), dp(4), dp(4), dp(4))
+            fun b(label: String, desc: String, act: () -> Unit) = addView(Ui.text(this@MainActivity, label, 16f, bold = true).apply {
+                gravity = Gravity.CENTER; contentDescription = desc; layoutParams = LinearLayout.LayoutParams(dp(44), dp(36))
+                setOnClickListener { act() }; Ui.squish(this)
+            })
+            b("⇄", "Swap sides") { splitTab?.let { select(it) } }
+            b("✕", "End split view") { exitSplit() }
+        }
+        root.addView(splitBar, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+        loadBuddy = Mascot(this, "walk").apply { visibility = View.GONE; alpha = 0f; elevation = dp(6).toFloat() }
+        root.addView(loadBuddy, FrameLayout.LayoutParams(dp(46), dp(56), Gravity.BOTTOM or Gravity.START))
+
         // invisible grip in the bottom-right corner: drag it in to pad the page on the unfolded screen
         padHandle = View(this).apply {
             visibility = View.GONE
@@ -797,6 +822,13 @@ class MainActivity : Activity() {
     }
 
     private fun select(t: Tab) {
+        // picking the tab that's in the right-hand pane swaps the two sides
+        if (splitTab === t) {
+            gecko2.releaseSession()
+            val prev = active
+            splitTab = if (prev != null && prev !== t && prev.url.isNotBlank()) prev else null
+            if (splitTab == null) exitSplit()
+        }
         if (active !== t && grid == null) capture()
         if (active !== t) hideFillStrip()
         val prev = active
@@ -814,6 +846,8 @@ class MainActivity : Activity() {
         showHome(t.url.isBlank())
         refreshBar(); refreshTabPill(); trimSessions(); saveTabsSoon()
         applySite()
+        if (splitTab != null) main.postDelayed({ showSplitPane(0) }, 60)
+        showBuddy(t.url.isNotBlank() && t.progress < 100)
     }
 
     private fun attachWhenOpen(s: GeckoSession, tries: Int) {
@@ -849,7 +883,7 @@ class MainActivity : Activity() {
     }
 
     private fun trimSessions() {
-        val live = tabs.filter { it.session != null && it !== active }.sortedByDescending { it.lastUsed }
+        val live = tabs.filter { it.session != null && it !== active && it !== splitTab }.sortedByDescending { it.lastUsed }
         live.drop(MAX_LIVE_SESSIONS - 1).forEach { t -> t.session?.close(); t.session = null }
     }
 
@@ -859,6 +893,7 @@ class MainActivity : Activity() {
         if (park && t.url.isNotBlank() && !t.private) parked.addFront(Page(t.url, t.title))
         tabs.removeAt(i)
         if (gecko.session === t.session) gecko.releaseSession()
+        if (t === splitTab) exitSplit()
         t.session?.close(); t.session = null
         if (t === active) {
             active = null
@@ -1083,6 +1118,14 @@ class MainActivity : Activity() {
             override fun onKill(session: GeckoSession) { recover(t) }
         }
 
+        try {
+            s.translationsSessionDelegate = object : org.mozilla.geckoview.TranslationsController.SessionTranslation.Delegate {
+                override fun onTranslationStateChange(session: GeckoSession, state: org.mozilla.geckoview.TranslationsController.SessionTranslation.TranslationState?) {
+                    state?.detectedLanguages?.docLangTag?.let { t.pageLang = it }
+                }
+            }
+        } catch (_: Throwable) { }
+
         s.mediaSessionDelegate = object : org.mozilla.geckoview.MediaSession.Delegate {
             override fun onActivated(session: GeckoSession, ms: org.mozilla.geckoview.MediaSession) { }
             override fun onPlay(session: GeckoSession, ms: org.mozilla.geckoview.MediaSession) {
@@ -1104,10 +1147,10 @@ class MainActivity : Activity() {
 
         s.progressDelegate = object : GeckoSession.ProgressDelegate {
             override fun onPageStart(session: GeckoSession, url: String) {
-                t.blocked.clear()
+                t.blocked.clear(); t.translated = false; t.pageLang = null
                 t.progress = 5; if (t === active) { refreshBar(); setMinimized(false) }
             }
-            override fun onProgressChange(session: GeckoSession, p: Int) { t.progress = p; if (t === active) refreshBar() }
+            override fun onProgressChange(session: GeckoSession, p: Int) { t.progress = p; if (t === active) { refreshBar(); showBuddy(p < 100) } }
             override fun onPageStop(session: GeckoSession, success: Boolean) {
                 t.progress = 100
                 if (t === active) { refreshBar(); main.postDelayed({ if (t === active && grid == null) capture() }, 900) }
@@ -1299,6 +1342,7 @@ class MainActivity : Activity() {
 
     private fun showParked() {
         showSheet("Later · ${parked.items.size}") { list ->
+            if (parked.items.isEmpty()) buddy(list)
             if (parked.items.isEmpty()) list.addView(Ui.text(this, "Nothing in Later. Swipe a tab sideways in the tab view to save it here, or let unused tabs move here on their own.", 13f, color = Ui.SOFT).apply { setPadding(dp(12), dp(8), dp(12), dp(8)) })
             else list.addView(Ui.text(this, "Tap to reopen · swipe to delete", 12f, color = Ui.SOFT).apply { setPadding(dp(12), 0, 0, dp(6)) })
             parked.items.forEach { p ->
@@ -1589,9 +1633,18 @@ class MainActivity : Activity() {
         if (!::padHandle.isInitialized) return
         val w = root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
         val on = w >= dp(560) && !fullscreen
-        val side = if (on) w * pct / 100 else 0
+        if (splitTab != null && (w < dp(560))) { main.post { exitSplit() } }
+        val split = splitTab != null && on
+        val side = if (on && !split) w * pct / 100 else 0
         padNow = pct
-        (gecko.layoutParams as FrameLayout.LayoutParams).apply { leftMargin = side; rightMargin = side }
+        (gecko.layoutParams as FrameLayout.LayoutParams).apply { leftMargin = side; rightMargin = if (split) w / 2 + dp(3) else side }
+        if (::gecko2.isInitialized) {
+            gecko2.visibility = if (split) View.VISIBLE else View.GONE
+            splitBar.visibility = if (split && !(::homeWrap.isInitialized && homeWrap.visibility == View.VISIBLE)) View.VISIBLE else View.GONE
+            (splitBar.layoutParams as FrameLayout.LayoutParams).topMargin = statusInset + dp(6)
+            (gecko2.layoutParams as FrameLayout.LayoutParams).apply { leftMargin = w / 2 + dp(3); topMargin = statusInset }
+            gecko2.requestLayout()
+        }
         gecko.requestLayout()
         padHandle.visibility = if (on) View.VISIBLE else View.GONE
         (padHandle.layoutParams as FrameLayout.LayoutParams).bottomMargin = bottomInset
@@ -1648,6 +1701,7 @@ class MainActivity : Activity() {
                 if (sheet !== page) return@post
                 col.removeView(loading)
                 if (art == null) {
+                    col.addView(Mascot(this, "wave"), LinearLayout.LayoutParams(dp(96), dp(116)).apply { gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(12) })
                     col.addView(Ui.text(this, "Reader mode couldn't find an article on this page.\n\nIt works best on news stories, blogs and recipes. Pages behind a sign-in may not open here.", 16f, color = Ui.SOFT).apply { gravity = Gravity.CENTER; setLineSpacing(0f, 1.25f) })
                     return@post
                 }
@@ -1693,6 +1747,100 @@ class MainActivity : Activity() {
                 })
             }
         }.start()
+    }
+
+    // ============================================================ translate
+
+    private fun translatePage(t: Tab) {
+        closeSheet()
+        val to = java.util.Locale.getDefault().language.ifBlank { "en" }
+        val st = try { t.session?.sessionTranslation } catch (_: Throwable) { null }
+        if (t.translated) {
+            st?.restoreOriginalPage(); t.translated = false; toast("Showing the original"); return
+        }
+        val from = t.pageLang?.substringBefore('-')
+        when {
+            from == to -> toast("This page is already in ${java.util.Locale(to).displayLanguage}")
+            st != null && from != null -> {
+                toast("Translating from ${java.util.Locale(from).displayLanguage}… (the first time downloads that language to your phone)")
+                st.translate(from, to, null).accept({ main.post { t.translated = true; toast("Translated · tap 🌐 again for the original") } },
+                    { main.post { googleTranslate(t, to) } })
+            }
+            else -> googleTranslate(t, to)
+        }
+    }
+
+    /** Backup when the page language can't be detected: Google's free translate proxy. */
+    private fun googleTranslate(t: Tab, to: String) {
+        toast("Opening a translated copy")
+        load("https://translate.google.com/translate?sl=auto&tl=$to&u=" + Uri.encode(t.url))
+    }
+
+    // ============================================================ split view (unfolded)
+
+    private lateinit var gecko2: GeckoView
+    private lateinit var splitBar: LinearLayout
+    private var splitTab: Tab? = null
+
+    private fun pickSplit() {
+        val cur = active ?: return
+        val others = tabs.filter { it !== cur && it.url.isNotBlank() && it.private == cur.private }.sortedByDescending { it.lastUsed }
+        if (others.isEmpty()) { closeSheet(); toast("Open another tab first, then pick it for the other side"); return }
+        showSheet("Put next to this page") { list ->
+            others.take(20).forEach { o ->
+                list.addView(pageRow(Ui.siteBubble(this, o.url, 32), o.label, host(o.url), onClick = { closeSheet(); enterSplit(o) }, onSwipe = null))
+            }
+        }
+    }
+
+    private fun enterSplit(o: Tab) {
+        splitTab = o
+        o.lastUsed = System.currentTimeMillis()
+        applyPagePad()
+        showSplitPane(0)
+    }
+
+    private fun showSplitPane(tries: Int) {
+        val st = splitTab ?: return
+        val s = ensureSession(st)
+        if (!s.isOpen || gecko.session === s) { if (tries < 40) main.postDelayed({ showSplitPane(tries + 1) }, 50); return }
+        if (gecko2.session !== s) {
+            gecko2.releaseSession()
+            gecko2.coverUntilFirstPaint(Ui.theme.bg)
+            gecko2.setSession(s)
+        }
+        applyPagePad()
+    }
+
+    private fun exitSplit() {
+        if (splitTab == null) return
+        splitTab = null
+        if (::gecko2.isInitialized) gecko2.releaseSession()
+        applyPagePad()
+        trimSessions()
+    }
+
+    // ============================================================ mascot
+
+    private lateinit var loadBuddy: Mascot
+
+    /** The cable buddy walks in at the bottom-left while a page loads. */
+    private fun showBuddy(on: Boolean) {
+        if (!::loadBuddy.isInitialized) return
+        val want = on && !(::homeWrap.isInitialized && homeWrap.visibility == View.VISIBLE) && !fullscreen && sheet == null
+        val lp = loadBuddy.layoutParams as FrameLayout.LayoutParams
+        lp.bottomMargin = bottomInset + dp(68); lp.leftMargin = dp(10)
+        if (want && loadBuddy.visibility != View.VISIBLE) {
+            loadBuddy.visibility = View.VISIBLE; loadBuddy.translationX = -dp(60).toFloat()
+            loadBuddy.animate().alpha(1f).translationX(0f).setDuration(320).setInterpolator(Ui.softBounce).start()
+        } else if (!want && loadBuddy.visibility == View.VISIBLE && loadBuddy.alpha > 0.5f) {
+            loadBuddy.animate().alpha(0f).translationX(-dp(60).toFloat()).setStartDelay(250).setDuration(260)
+                .withEndAction { loadBuddy.visibility = View.GONE }.start()
+        }
+    }
+
+    private fun buddy(list: LinearLayout, mood: String = "wave") {
+        list.addView(Mascot(this, mood), LinearLayout.LayoutParams(dp(84), dp(100)).apply { gravity = Gravity.CENTER_HORIZONTAL; topMargin = dp(8) })
     }
 
     // ============================================================ tab reminders
@@ -1754,6 +1902,7 @@ class MainActivity : Activity() {
     private fun showOffline() {
         val items = Reader.saved(this)
         showSheet("Offline · ${items.size}") { list ->
+            if (items.isEmpty()) buddy(list)
             if (items.isEmpty()) list.addView(Ui.text(this, "Nothing saved yet. On an article, tap ⋯ › Save offline and it'll open here even with no signal.", 13f, color = Ui.SOFT).apply { setPadding(dp(12), dp(8), dp(12), dp(8)) })
             else list.addView(Ui.text(this, "Tap to read · swipe to delete", 12f, color = Ui.SOFT).apply { setPadding(dp(12), 0, 0, dp(6)) })
             items.forEach { sv ->
@@ -1982,6 +2131,7 @@ class MainActivity : Activity() {
             rows += "▭   ${if (t.desktop) "Mobile site" else "Desktop site"}" to { closeSheet(); toggleDesktop(t); Unit }
             rows += "📖   Reader mode" to { showReader(t); Unit }
             rows += "⏰   Remind me" to { showRemind(t); Unit }
+            rows += "🌐   ${if (t.translated) "Show original" else "Translate"}" to { translatePage(t); Unit }
         }
         rows += "🕶   ${if (privacyMode) "Lock privacy" else "Privacy"}" to { closeSheet(); togglePrivacy(); Unit }
         rows.forEach { (label, act) ->
@@ -2046,6 +2196,8 @@ class MainActivity : Activity() {
                 acts += Triple("📖", "Reader") { showReader(t!!) }
                 acts += Triple("⏰", "Remind me") { showRemind(t!!) }
                 acts += Triple("📥", "Save offline") { saveOffline(t!!) }
+                acts += Triple("🌐", if (t!!.translated) "Original" else "Translate") { translatePage(t!!) }
+                if (root.width >= dp(560)) acts += Triple("◫", if (splitTab != null) "End split" else "Split view") { if (splitTab != null) { closeSheet(); exitSplit() } else pickSplit() }
             }
             acts += Triple("📚", "Offline") { showOffline() }
             acts += Triple("✨", "Autofill") { showAutofill() }
