@@ -18,6 +18,9 @@ object Gecko {
     private const val UBLOCK_ID = "uBlock0@raymondhill.net"
     private const val DARKREADER = "https://addons.mozilla.org/firefox/downloads/latest/darkreader/latest.xpi"
     private const val DARKREADER_ID = "addon@darkreader.org"
+    // Consent-O-Matic: answers cookie pop-ups with "reject" for you (Firefox's own version was removed)
+    private const val CONSENT = "https://addons.mozilla.org/firefox/downloads/latest/consent-o-matic/latest.xpi"
+    private const val CONSENT_ID = "gdpr@cavi.au.dk"
 
     fun colorScheme(c: Context) =
         if (Prefs(c).darkMode == "off") GeckoRuntimeSettings.COLOR_SCHEME_SYSTEM else GeckoRuntimeSettings.COLOR_SCHEME_DARK
@@ -37,8 +40,6 @@ object Gecko {
             .strictSocialTrackingProtection(strict)
             .cookieBehavior(ContentBlocking.CookieBehavior.ACCEPT_FIRST_PARTY_AND_ISOLATE_OTHERS)
             .safeBrowsing(ContentBlocking.SafeBrowsing.DEFAULT)
-            .cookieBannerHandlingMode(cookieMode(c))
-            .cookieBannerHandlingModePrivateBrowsing(cookieMode(c))
             .build()
         val settings = GeckoRuntimeSettings.Builder()
             .contentBlocking(blocking)
@@ -78,14 +79,7 @@ object Gecko {
         s.contentBlocking.setEnhancedTrackingProtectionLevel(if (p.strictTracking) ContentBlocking.EtpLevel.STRICT else ContentBlocking.EtpLevel.DEFAULT)
         s.contentBlocking.setStrictSocialTrackingProtection(p.strictTracking)
         s.setGlobalPrivacyControl(p.gpc)
-        s.contentBlocking.setCookieBannerMode(cookieMode(c))
-        s.contentBlocking.setCookieBannerModePrivateBrowsing(cookieMode(c))
     }
-
-    /** Reject cookie banners for you (falls back to accepting only when a site offers no "reject"). */
-    private fun cookieMode(c: Context) =
-        if (Prefs(c).cookieDecline) ContentBlocking.CookieBannerMode.COOKIE_BANNER_MODE_REJECT
-        else ContentBlocking.CookieBannerMode.COOKIE_BANNER_MODE_DISABLED
 
     fun syncAdBlock(c: Context) = syncExtensions(c)
 
@@ -95,7 +89,7 @@ object Gecko {
         val ctl = runtime(c).webExtensionController
         ctl.list().accept({ list ->
             fun sync(id: String, url: String, want: Boolean, done: (Boolean) -> Unit) {
-                val ext = list?.firstOrNull { it.id == id }
+                val ext = list?.firstOrNull { it.id == id || (id == CONSENT_ID && it.metaData.name?.contains("Consent-O-Matic", true) == true) }
                 when {
                     want && ext == null -> ctl.install(url).accept({ done(true) }, { e -> Log.w("Connectable", "install $id failed", e) })
                     !want && ext != null -> ctl.uninstall(ext).accept({ done(false) }, { })
@@ -105,6 +99,7 @@ object Gecko {
             }
             sync(UBLOCK_ID, UBLOCK, prefs.adBlock) { prefs.ublockInstalled = it }
             sync(DARKREADER_ID, DARKREADER, prefs.darkMode == "force") { }
+            sync(CONSENT_ID, CONSENT, prefs.cookieDecline) { }
         }, { })
     }
 

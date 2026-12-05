@@ -2045,7 +2045,7 @@ class MainActivity : Activity() {
             }
             section(list, "COOKIE POP-UPS")
             list.addView(chips(listOf("on" to "Decline them for me", "off" to "Leave them"), if (prefs.cookieDecline) "on" else "off") {
-                prefs.cookieDecline = it == "on"; Gecko.applyPrivacy(this); showFullMenu(false)
+                prefs.cookieDecline = it == "on"; Gecko.syncExtensions(this); showFullMenu(false)
             })
             section(list, "TEXT SIZE")
             list.addView(chips(listOf("85" to "Small", "100" to "Normal", "115" to "Large", "130" to "Larger", "150" to "Huge"), prefs.textSize.toString()) {
