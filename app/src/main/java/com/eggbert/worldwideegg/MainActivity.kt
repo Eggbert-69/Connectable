@@ -198,6 +198,7 @@ class MainActivity : Activity() {
     override fun onPause() {
         super.onPause()
         if (started) { saveTabs(); if (privacyMode) savePrivacyTabs() }
+        SearchWidget.refresh(this)
     }
 
     override fun onStop() {
@@ -234,6 +235,17 @@ class MainActivity : Activity() {
 
     private fun handleIntent(i: Intent?): Boolean {
         i ?: return false
+        if (i.action == SearchWidget.ACTION_SEARCH) {
+            // from the home-screen widget: straight to a fresh search with the keyboard up
+            closeSheet(animate = false)
+            val cur = active
+            if (cur == null || cur.url.isNotBlank()) newTab("", select = true) else select(cur)
+            setMinimized(false)
+            main.postDelayed({
+                urlField.requestFocus(); urlField.selectAll(); showKeyboard()
+            }, 350)
+            return true
+        }
         val target = when (i.action) {
             Intent.ACTION_VIEW -> i.dataString
             Intent.ACTION_SEND -> i.getStringExtra(Intent.EXTRA_TEXT)?.let { t ->
