@@ -271,20 +271,21 @@ class MainActivity : Activity() {
         // invisible grip in the bottom-right corner: drag it in to pad the page on the unfolded screen
         padHandle = View(this).apply {
             visibility = View.GONE
-            var x0 = 0f; var start = 0; var live = 0; var moved = false
+            var x0 = 0f; var y0 = 0f; var start = 0; var live = 0; var moved = false
             setOnTouchListener { v, e ->
                 when (e.actionMasked) {
-                    android.view.MotionEvent.ACTION_DOWN -> { x0 = e.rawX; start = prefs.unfoldedPad; live = start; moved = false }
+                    android.view.MotionEvent.ACTION_DOWN -> { x0 = e.rawX; y0 = e.rawY; start = prefs.unfoldedPad; live = start; moved = false }
                     android.view.MotionEvent.ACTION_MOVE -> {
-                        val dx = e.rawX - x0
-                        if (!moved && Math.abs(dx) > dp(6)) {
+                        val dx = e.rawX - x0; val dy = e.rawY - y0
+                        if (!moved && (Math.abs(dx) > dp(6) || Math.abs(dy) > dp(6))) {
                             moved = true; v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
                             padLabel.background = Ui.glass(this@MainActivity, 18f, 0xF4)
                             padLabel.animate().cancel(); padLabel.alpha = 1f; padLabel.visibility = View.VISIBLE
                         }
                         if (moved) {
                             val w = root.width.coerceAtLeast(1)
-                            val next = (start - dx * 100f / w).toInt().coerceIn(0, 25)
+                            // left or down adds padding; right or up takes it away (up has room to get back to full width)
+                            val next = (start + (dy - dx) * 100f / w).toInt().coerceIn(0, 25)
                             if (next != live) {
                                 live = next; applyPagePad(live)
                                 if (live == 0 || live == 25) v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
