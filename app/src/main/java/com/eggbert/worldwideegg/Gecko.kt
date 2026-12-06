@@ -54,16 +54,8 @@ object Gecko {
         rt = r
         Autofill.init(c)
         Autofill.install(r)
-        r.webExtensionController.promptDelegate = object : WebExtensionController.PromptDelegate {
-            override fun onInstallPromptRequest(
-                extension: WebExtension, permissions: Array<out String>, origins: Array<out String>, dataCollection: Array<out String>,
-            ): GeckoResult<WebExtension.PermissionPromptResponse> =
-                GeckoResult.fromValue(WebExtension.PermissionPromptResponse(true, true, false))
-
-            override fun onUpdatePrompt(
-                extension: WebExtension, permissions: Array<out String>, origins: Array<out String>, dataCollection: Array<out String>,
-            ): GeckoResult<org.mozilla.geckoview.AllowOrDeny> = GeckoResult.allow()
-        }
+        r.webExtensionController.promptDelegate = Extensions.promptDelegate
+        Extensions.init(r)
         return r
     }
 

@@ -48,6 +48,7 @@ import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoView
 import org.mozilla.geckoview.StorageController
+import org.mozilla.geckoview.WebExtension
 import org.mozilla.geckoview.WebResponse
 import java.io.File
 
@@ -60,6 +61,7 @@ class MainActivity : Activity() {
         const val REQ_BG = 15
         const val REQ_CAL = 16
         const val REQ_NOTIFY = 17
+        const val REQ_XPI = 18
         private const val MAX_LIVE_SESSIONS = 6
     }
 
@@ -155,6 +157,7 @@ class MainActivity : Activity() {
         history = PageList(this, "history", 20000)
         parked = PageList(this, "parked", 2000)
         runtime = Gecko.runtime(this)
+        Extensions.host = extensionHost
         prompts = Prompts(this)
         Themes.custom = prefs.customThemes
         Ui.style = prefs.style
@@ -258,6 +261,7 @@ class MainActivity : Activity() {
             REQ_FILE -> prompts.onFileResult(if (resultCode == RESULT_OK) data else null)
             REQ_IMPORT -> if (resultCode == RESULT_OK) data?.data?.let { runImport(it) }
             REQ_BG -> if (resultCode == RESULT_OK && data != null) savePickedPhotos(data)
+            REQ_XPI -> if (resultCode == RESULT_OK) data?.data?.let { Extensions.installFile(this, it) }
         }
     }
 
@@ -1159,6 +1163,7 @@ class MainActivity : Activity() {
     private fun attach(t: Tab, s: GeckoSession) {
         s.promptDelegate = prompts
         Autofill.attach(s)
+        Extensions.attach(s)
         s.permissionDelegate = prompts
 
         s.navigationDelegate = object : GeckoSession.NavigationDelegate {
@@ -1186,6 +1191,11 @@ class MainActivity : Activity() {
 
             override fun onLoadRequest(session: GeckoSession, request: GeckoSession.NavigationDelegate.LoadRequest): GeckoResult<AllowOrDeny> {
                 val scheme = Uri.parse(request.uri).scheme?.lowercase() ?: return GeckoResult.allow()
+                // "Add to Firefox" on addons.mozilla.org (or any .xpi link): add it here instead of downloading it
+                if ((scheme == "https" || scheme == "http") && Extensions.isXpi(request.uri)) {
+                    main.post { Extensions.installUrl(request.uri) }
+                    return GeckoResult.deny()
+                }
                 if (scheme in setOf("http", "https", "about", "data", "blob", "file", "moz-extension", "resource", "javascript", "view-source"))
                     return GeckoResult.allow()
                 openExternal(request.uri)
@@ -1215,7 +1225,11 @@ class MainActivity : Activity() {
             override fun onContextMenu(session: GeckoSession, screenX: Int, screenY: Int, element: GeckoSession.ContentDelegate.ContextElement) {
                 showContextMenu(t, element)
             }
-            override fun onExternalResponse(session: GeckoSession, response: WebResponse) { Downloads.save(this@MainActivity, response) }
+            override fun onExternalResponse(session: GeckoSession, response: WebResponse) {
+                val type = response.headers.entries.firstOrNull { it.key.equals("content-type", true) }?.value
+                if (Extensions.isXpi(response.uri, type)) { try { response.body?.close() } catch (_: Exception) { }; Extensions.installUrl(response.uri); return }
+                Downloads.save(this@MainActivity, response)
+            }
             override fun onCloseRequest(session: GeckoSession) { closeTabOnScreen(t) }
             override fun onCrash(session: GeckoSession) { recover(t) }
             override fun onKill(session: GeckoSession) { recover(t) }
@@ -1410,6 +1424,7 @@ class MainActivity : Activity() {
 
     private fun closeSheet(animate: Boolean = true) {
         settingsParent = null
+        popupSession?.let { ps -> popupSession = null; main.postDelayed({ try { ps.close() } catch (_: Throwable) { } }, 200) }
         val s = sheet ?: return
         sheet = null
         if (!animate) { root.removeView(s); return }
@@ -2306,6 +2321,9 @@ class MainActivity : Activity() {
         // 2 · protection: one tap pauses it on this site (and it stays paused here until you turn it back on)
         if (page) list.addView(protectionSwitch(t!!))
 
+        // 2b · your add-ons' buttons (with this tab's badges); tap one to open its popup
+        addonStrip(t)?.let { list.addView(it) }
+
         // 3 · every action, as tiles
         val acts = ArrayList<Triple<String, String, () -> Unit>>()
         acts += Triple("＋", "New tab") { closeSheet(); newTab("", select = true); Unit }
@@ -2389,6 +2407,242 @@ class MainActivity : Activity() {
         return row
     }
 
+    // ============================================================ extensions (Firefox add-ons)
+
+    /** The add-on popup showing in a sheet right now, if any. */
+    private var popupSession: GeckoSession? = null
+    /** Redraws the extensions page you're on when an add-on is added, removed or changes. */
+    private var extRefresh: (() -> Unit)? = null
+    private var extSheet: FrameLayout? = null
+
+    private val extensionHost = object : Extensions.Host {
+        override fun confirmInstall(name: String, perms: List<String>, answer: (Boolean) -> Unit) {
+            var done = false
+            fun reply(ok: Boolean) { if (!done) { done = true; answer(ok) } }
+            val msg = if (perms.isEmpty()) "It doesn't ask for any special access."
+                else "It will be able to:\n\n" + perms.joinToString("\n") { "•  $it" }
+            AlertDialog.Builder(this@MainActivity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Add $name?")
+                .setMessage(msg)
+                .setPositiveButton("Add") { _, _ -> reply(true) }
+                .setNegativeButton("Cancel") { _, _ -> reply(false) }
+                .setOnDismissListener { reply(false) }
+                .show()
+        }
+
+        override fun openTab(url: String, focus: Boolean): GeckoSession = extensionTab(url, focus)
+
+        override fun showPopup(ext: WebExtension, session: GeckoSession) = showAddonPopup(ext, session)
+
+        override fun changed() {
+            if (sheet != null && sheet === extSheet) extRefresh?.invoke()
+        }
+
+        override fun toast(s: String) = this@MainActivity.toast(s)
+    }
+
+    /** A new tab whose page the engine (an add-on) loads itself. */
+    private fun extensionTab(url: String, focus: Boolean): GeckoSession {
+        val t = Tab(url)
+        t.parentId = active?.id ?: -1
+        t.private = privacyMode
+        val s = Gecko.newSession(prefs.desktopSites, t.private, true)
+        attach(t, s)
+        t.session = s
+        s.open(runtime)
+        tabs.add((active?.let { tabs.indexOf(it) + 1 } ?: tabs.size).coerceIn(0, tabs.size), t)
+        if (focus) { closeSheet(); main.post { select(t) } } else { refreshTabPill(); saveTabsSoon() }
+        return s
+    }
+
+    private fun addonIcon(e: WebExtension, sizeDp: Int, into: android.widget.ImageView) {
+        into.setImageResource(R.drawable.sp_extension)
+        try {
+            e.metaData.icon?.getBitmap(dp(sizeDp))?.accept({ b -> if (b != null) main.post { into.setImageBitmap(b) } }, { })
+        } catch (_: Throwable) { }
+    }
+
+    private fun actionIcon(b: Extensions.Button, sizeDp: Int, into: android.widget.ImageView) {
+        addonIcon(b.ext, sizeDp, into)
+        try {
+            b.action.icon?.getBitmap(dp(sizeDp))?.accept({ bmp -> if (bmp != null) main.post { into.setImageBitmap(bmp) } }, { })
+        } catch (_: Throwable) { }
+    }
+
+    /** One row of add-on buttons for the ⋯ menu. Nothing shows if you have no add-ons with buttons. */
+    private fun addonStrip(t: Tab?): View? {
+        val buttons = Extensions.buttons(t?.session)
+        if (buttons.isEmpty()) return null
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(3), dp(2), dp(3), dp(4)) }
+        buttons.forEach { b ->
+            val chip = FrameLayout(this).apply {
+                background = Ui.chip(this@MainActivity, radiusDp = 16f)
+                contentDescription = b.title + (b.badge?.let { ", $it" } ?: "")
+                layoutParams = LinearLayout.LayoutParams(dp(56), dp(48)).apply { marginEnd = dp(6) }
+                setOnClickListener { closeSheet(); b.click() }
+                setOnLongClickListener { toast(b.title); true }
+            }
+            chip.addView(android.widget.ImageView(this).apply { actionIcon(b, 24, this) },
+                FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
+            b.badge?.let { badge ->
+                chip.addView(Ui.text(this, badge.take(4), 9.5f, bold = true, color = b.action.badgeTextColor ?: Color.WHITE).apply {
+                    setShadowLayer(0f, 0f, 0f, 0); gravity = Gravity.CENTER
+                    setPadding(dp(4), 0, dp(4), 0); minWidth = dp(16)
+                    background = Ui.chip(this@MainActivity, b.action.badgeBackgroundColor ?: Ui.ACCENT, 8f)
+                }, FrameLayout.LayoutParams(WRAP_CONTENT, dp(16), Gravity.TOP or Gravity.END).apply { setMargins(0, dp(3), dp(3), 0) })
+            }
+            Ui.squish(chip)
+            row.addView(chip)
+        }
+        row.addView(Ui.text(this, "🧩", 18f, bold = true).apply {
+            gravity = Gravity.CENTER; background = Ui.chip(this@MainActivity, radiusDp = 16f)
+            contentDescription = "Manage extensions"
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+            setOnClickListener { showExtensions() }; Ui.squish(this)
+        })
+        return android.widget.HorizontalScrollView(this).apply { addView(row); isHorizontalScrollBarEnabled = false }
+    }
+
+    /** An add-on's popup (like the one a toolbar button opens on a computer), in a sheet. */
+    private fun showAddonPopup(e: WebExtension, s: GeckoSession) {
+        val opts = Extensions.optionsUrl(e)
+        val rootH = root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        val view = GeckoView(this)
+        showSheet(e.metaData.name ?: "Add-on", action = opts?.let { "Settings" to { closeSheet(); newTab(it, select = true); Unit } }) { list ->
+            list.addView(view, LinearLayout.LayoutParams(MATCH_PARENT, (rootH * 0.6f).toInt().coerceAtMost(dp(560))).apply { setMargins(dp(4), 0, dp(4), 0) })
+        }
+        view.coverUntilFirstPaint(Ui.theme.bg)
+        view.setSession(s)
+        popupSession = s
+        s.contentDelegate = object : GeckoSession.ContentDelegate {
+            override fun onCloseRequest(session: GeckoSession) { if (popupSession === session) closeSheet() }
+        }
+        s.navigationDelegate = object : GeckoSession.NavigationDelegate {
+            override fun onNewSession(session: GeckoSession, uri: String): GeckoResult<GeckoSession> =
+                GeckoResult.fromValue(extensionTab(uri, true))
+        }
+    }
+
+    private fun extRow(e: WebExtension, sub: String, onClick: () -> Unit): View {
+        val r = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; isClickable = true
+            background = Ui.chip(this@MainActivity, radiusDp = 20f)
+            setPadding(dp(12), dp(10), dp(14), dp(10))
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(6), dp(4), dp(6), dp(4)) }
+            setOnClickListener { onClick() }
+        }
+        val iconBox = FrameLayout(this).apply {
+            background = Ui.chip(this@MainActivity, Color.parseColor("#26FFFFFF"), 13f)
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
+        }
+        iconBox.addView(android.widget.ImageView(this).apply { addonIcon(e, 28, this); alpha = if (e.metaData.enabled) 1f else 0.45f },
+            FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
+        r.addView(iconBox)
+        val txt = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, dp(8), 0); layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f) }
+        txt.addView(Ui.text(this, e.metaData.name ?: e.id, 16f, bold = true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
+        txt.addView(Ui.text(this, sub, 12.5f, color = Ui.SOFT).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(0, dp(2), 0, 0) })
+        r.addView(txt)
+        r.addView(Ui.text(this, "›", 20f, color = Ui.SOFT))
+        Ui.squish(r)
+        return r
+    }
+
+    private fun managedNote(e: WebExtension): String = when (e.id) {
+        "uBlock0@raymondhill.net" -> "Built in · on/off in Privacy & security"
+        "addon@darkreader.org" -> "Built in · on when Dark mode is “Force every site dark”"
+        else -> "Built in · on/off in Privacy & security (cookie pop-ups)"
+    }
+
+    /** Settings › Extensions: add Firefox add-ons and manage them. */
+    private fun showExtensions(animate: Boolean = true) {
+        showSheet("Extensions", action = "‹ Settings" to { showSettings(false) }, animate = animate) { list ->
+            list.addView(chips(listOf("browse" to "⌕ Browse add-ons", "link" to "⎘ Add from link", "file" to "⇩ Add a file"), "") {
+                when (it) {
+                    "browse" -> { closeSheet(); newTab(Extensions.AMO, select = true) }
+                    "link" -> askAddonLink()
+                    else -> {
+                        val i = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                        try { startActivityForResult(i, REQ_XPI) } catch (_: Exception) { toast("No file picker found") }
+                    }
+                }
+            })
+            val mine = Extensions.mine
+            section(list, "YOURS")
+            if (mine.isEmpty()) list.addView(Ui.text(this, "None yet. Tap Browse add-ons, find one, then tap “Add to Firefox”. It installs here.", 13f, color = Ui.SOFT)
+                .apply { setPadding(dp(14), 0, dp(14), dp(8)) })
+            mine.forEach { e ->
+                val sub = listOfNotNull(if (e.metaData.enabled) "On" else "Off", e.metaData.version?.let { "v$it" },
+                    if (e.metaData.allowedInPrivateBrowsing) "private tabs too" else null).joinToString(" · ")
+                list.addView(extRow(e, sub) { showExtension(e.id) })
+            }
+            val built = Extensions.all.filter { Extensions.isManaged(it) && it.id != "filler@connectable.egg" }
+            if (built.isNotEmpty()) {
+                section(list, "BUILT IN")
+                built.forEach { e -> list.addView(extRow(e, managedNote(e)) { showExtension(e.id) }) }
+            }
+            list.addView(Ui.text(this, "Add-ons made for Firefox for Android work best. Most others work too, but some may not.", 12f, color = Ui.SOFT)
+                .apply { setPadding(dp(14), dp(10), dp(14), dp(6)) })
+        }
+        extSheet = sheet
+        extRefresh = { showExtensions(false) }
+        settingsParent = { showSettings(false) }
+    }
+
+    /** One add-on: on/off, private tabs, its settings, update, remove. */
+    private fun showExtension(id: String, animate: Boolean = false) {
+        val e = Extensions.all.firstOrNull { it.id == id } ?: run { showExtensions(false); return }
+        val managed = Extensions.isManaged(e)
+        val again = { showExtension(id) }
+        showSheet(e.metaData.name ?: "Add-on", action = "‹ Extensions" to { showExtensions(false) }, animate = animate) { list ->
+            val about = listOfNotNull(e.metaData.description?.takeIf { it.isNotBlank() },
+                listOfNotNull(e.metaData.version?.let { "Version $it" }, e.metaData.creatorName?.let { "by $it" }).joinToString(" ").takeIf { it.isNotBlank() })
+            about.forEach { list.addView(Ui.text(this, it, 13.5f, color = Ui.SOFT).apply { setPadding(dp(14), dp(2), dp(14), dp(6)) }) }
+            if (managed) {
+                list.addView(Ui.text(this, managedNote(e), 13f, bold = true).apply { setPadding(dp(14), dp(6), dp(14), dp(6)) })
+            } else {
+                section(list, "THIS ADD-ON")
+                list.addView(chips(listOf("on" to "On", "off" to "Off"), if (e.metaData.enabled) "on" else "off") { Extensions.setEnabled(e, it == "on") })
+                section(list, "IN PRIVATE TABS")
+                list.addView(chips(listOf("yes" to "Allowed", "no" to "Not allowed"), if (e.metaData.allowedInPrivateBrowsing) "yes" else "no") { Extensions.setPrivate(e, it == "yes") })
+            }
+            section(list, "MORE")
+            Extensions.defaultButton(e)?.let { b ->
+                if (e.metaData.enabled) list.addView(settingsRow("🧩", Color.parseColor("#5B7FA0"), "Open", "Its pop-up, like tapping its button") { b.click() })
+            }
+            Extensions.optionsUrl(e)?.let { url ->
+                list.addView(settingsRow("⚙", Color.parseColor("#5A6470"), "Its settings", "Opens in a new tab") { closeSheet(); newTab(url, select = true) })
+            }
+            if (!managed) {
+                list.addView(settingsRow("⬆", Color.parseColor("#4F8A7E"), "Check for update", "Add-ons also update on their own") { Extensions.update(e) })
+                list.addView(settingsRow("✕", Color.parseColor("#B04A5A"), "Remove", "Takes it and its data off Connectable") {
+                    AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Remove ${e.metaData.name}?")
+                        .setPositiveButton("Remove") { _, _ -> Extensions.remove(e); showExtensions(false) }
+                        .setNegativeButton("Cancel", null).show()
+                })
+            }
+        }
+        extSheet = sheet
+        extRefresh = { again() }
+        settingsParent = { showExtensions(false) }
+    }
+
+    private fun askAddonLink() {
+        val clip = try { getSystemService(ClipboardManager::class.java).primaryClip?.getItemAt(0)?.text?.toString()?.trim() } catch (_: Exception) { null }
+        val field = EditText(this).apply {
+            hint = "addons.mozilla.org link or .xpi link"; isSingleLine = true
+            inputType = InputType.TYPE_TEXT_VARIATION_URI
+            if (clip != null && clip.startsWith("http")) setText(clip)
+        }
+        val box = FrameLayout(this).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(field) }
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Add from link").setView(box)
+            .setPositiveButton("Add") { _, _ ->
+                val u = field.text.toString().trim()
+                if (u.isBlank()) return@setPositiveButton
+                Extensions.installUrl(if (u.startsWith("http") || u.startsWith("file:")) u else "https://$u")
+            }
+            .setNegativeButton("Cancel", null).show()
+    }
+
     // ============================================================ settings (own page, grouped)
 
     private class Cat(val id: String, val icon: String, val color: Int, val title: String, val keywords: String, val summary: () -> String)
@@ -2421,6 +2675,10 @@ class MainActivity : Activity() {
             Cat("look", "🎨", Color.parseColor("#C0606E"), "Look & feel", "theme studio colors menu style arc pop-over home background photos wallpaper glass") {
                 listOf("Theme: ${Ui.theme.name}", "menu: " + when (prefs.menuStyle) { "arc" -> "thumb arc"; "pop" -> "corner pop-over"; else -> "full panel" },
                     when (prefs.homeBg) { "photos" -> "photos"; "glow" -> "glow"; else -> "plain" }).joinToString(" · ")
+            },
+            Cat("extensions", "🧩", Color.parseColor("#5B7FA0"), "Extensions", "extensions add-ons addons firefox xpi plugins ublock dark reader install") {
+                val n = Extensions.mine.size
+                if (n == 0) "Add Firefox add-ons" else "$n added · ${Extensions.mine.count { it.metaData.enabled }} on"
             },
             Cat("app", "⇩", Color.parseColor("#5A6470"), "Import, downloads & updates", "import edge chrome bookmarks default browser downloads updates version build") {
                 "Build ${Updater.installedBuild(this)}" + (if (isDefaultBrowser()) " · default browser ✓" else "")
@@ -2524,7 +2782,7 @@ class MainActivity : Activity() {
                 val all = cats()
                 val shown = if (words.isEmpty()) all else all.filter { c -> words.all { w -> (c.title + " " + c.keywords).lowercase().contains(w) } }
                 if (words.isEmpty()) {
-                    val groups = listOf("BROWSING" to listOf("search", "pages", "tabs"), "YOU" to listOf("privacy", "autofill", "look"), "APP" to listOf("app"))
+                    val groups = listOf("BROWSING" to listOf("search", "pages", "tabs"), "YOU" to listOf("privacy", "autofill", "look"), "APP" to listOf("extensions", "app"))
                     groups.forEach { (label, ids) ->
                         section(holder, label)
                         all.filter { it.id in ids }.forEach { c -> holder.addView(settingsRow(c.icon, c.color, c.title, c.summary()) { showSettingsCat(c.id) }) }
@@ -2543,6 +2801,7 @@ class MainActivity : Activity() {
     }
 
     private fun showSettingsCat(id: String, animate: Boolean = true) {
+        if (id == "extensions") { showExtensions(animate); return }
         val c = cats().firstOrNull { it.id == id } ?: return
         val t = active
         val again = { showSettingsCat(id, false) }

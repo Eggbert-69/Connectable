@@ -67,6 +67,7 @@ object Icons {
         "✓" to Icon(R.drawable.sp_check, "Done"),
         "⋯" to Icon(R.drawable.sp_menu, "Menu"),
         "⎘" to Icon(R.drawable.sp_link, "Copy link"),
+        "🧩" to Icon(R.drawable.sp_extension, "Extensions"),
     )
 
     /** Splits [s] into symbols (whole emoji, not halves), dropping emoji variation selectors. */
