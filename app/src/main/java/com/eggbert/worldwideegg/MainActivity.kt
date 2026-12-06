@@ -2242,7 +2242,9 @@ class MainActivity : Activity() {
                 onClick = { installUpdate(update) }, onSwipe = null, highlight = true))
         }
 
-        // 1 · the things you reach for most, icon-only
+        // 1 · on a page: back, forward, reload, bookmark, share as icons. On the home screen there's
+        // nothing page-specific, and New tab / Tabs / Bookmarks / History are already tiles below,
+        // so this row is skipped (it used to repeat them).
         val navs = ArrayList<Pair<String, () -> Unit>>()
         if (page) {
             navs += "←" to { closeSheet(); if (t!!.canGoBack) t.session?.goBack() else toast("Nothing to go back to"); Unit }
@@ -2250,11 +2252,6 @@ class MainActivity : Activity() {
             navs += "⟳" to { closeSheet(); t!!.session?.reload(); Unit }
             navs += (if (bookmarks.contains(t!!.url)) "★" else "☆") to { closeSheet(); toggleBookmark(); Unit }
             navs += "⇪" to { closeSheet(); share(t.url); Unit }
-        } else {
-            navs += "＋" to { closeSheet(); newTab("", select = true); Unit }
-            navs += "⧉" to { showTabs(); Unit }
-            navs += "☆" to { showBookmarks(); Unit }
-            navs += "↺" to { showHistory(); Unit }
         }
         val nav = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         navs.forEach { (icon, act) ->
@@ -2264,7 +2261,7 @@ class MainActivity : Activity() {
                 setOnClickListener { act() }; Ui.squish(this)
             })
         }
-        list.addView(nav)
+        if (navs.isNotEmpty()) list.addView(nav)
 
         // 2 · protection: one tap pauses it on this site (and it stays paused here until you turn it back on)
         if (page) list.addView(protectionSwitch(t!!))
