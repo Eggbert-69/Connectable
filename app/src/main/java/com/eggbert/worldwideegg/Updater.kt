@@ -12,8 +12,8 @@ import java.net.URL
 
 /** Checks GitHub releases for a newer build and installs it (same flow as Eggclock). */
 object Updater {
-    private const val API = "https://api.github.com/repos/Eggbert-69/worldwideegg/releases/latest"
-    private const val LATEST_PAGE = "https://github.com/Eggbert-69/worldwideegg/releases/latest"
+    private const val API = "https://api.github.com/repos/Eggbert-69/Connectable/releases/latest"
+    private const val LATEST_PAGE = "https://github.com/Eggbert-69/Connectable/releases/latest"
     private const val PREFS = "wwe_update"
 
     data class Release(val build: Long, val name: String, val apkUrl: String)
@@ -43,7 +43,7 @@ object Updater {
             val loc = conn.getHeaderField("Location")
             conn.disconnect()
             tag = loc?.substringAfter("/releases/tag/", "")?.takeIf { it.isNotBlank() }?.let { Uri.decode(it) }
-            if (tag != null) apk = "https://github.com/Eggbert-69/worldwideegg/releases/download/$tag/Connectable.apk"
+            if (tag != null) apk = "https://github.com/Eggbert-69/Connectable/releases/download/$tag/Connectable.apk"
         } catch (e: Throwable) { lastError = e.message ?: e.javaClass.simpleName }
         if (tag == null) try {
             val conn = URL(API).openConnection() as HttpURLConnection

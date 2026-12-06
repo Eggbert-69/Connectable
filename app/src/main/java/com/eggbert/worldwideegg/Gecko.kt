@@ -103,6 +103,20 @@ object Gecko {
         }, { })
     }
 
+    private var ublockPaused: Boolean? = null
+
+    /** Turns uBlock Origin off while you're on a site where you paused protection, and back on after. */
+    fun pauseUblock(c: Context, paused: Boolean) {
+        if (ublockPaused == paused || !Prefs(c).adBlock) return
+        ublockPaused = paused
+        val ctl = runtime(c).webExtensionController
+        ctl.list().accept({ list ->
+            val ext = list?.firstOrNull { it.id == UBLOCK_ID } ?: return@accept
+            val src = WebExtensionController.EnableSource.USER
+            if (paused) ctl.disable(ext, src) else ctl.enable(ext, src)
+        }, { })
+    }
+
     fun newSession(desktop: Boolean, private: Boolean = false): GeckoSession = GeckoSession(
         GeckoSessionSettings.Builder()
             .usePrivateMode(private)

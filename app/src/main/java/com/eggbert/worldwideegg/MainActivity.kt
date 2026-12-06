@@ -286,6 +286,11 @@ class MainActivity : Activity() {
             onRelease = { go -> endPull(go) }
         }
         root.addView(gecko, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        switchCover = android.widget.ImageView(this).apply {
+            scaleType = android.widget.ImageView.ScaleType.FIT_START; visibility = View.GONE
+            setBackgroundColor(Ui.theme.bg)
+        }
+        root.addView(switchCover, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT).apply { topMargin = statusInset })
         pullDot = Ui.text(this, "⟳", 22f, bold = true).apply {
             gravity = Gravity.CENTER; visibility = View.GONE; elevation = dp(8).toFloat()
         }
@@ -842,7 +847,7 @@ class MainActivity : Activity() {
             val s = ensureSession(t)
             attachWhenOpen(s, 0)
         }
-        minimized = true; setMinimized(false)
+        if (minimized) setMinimized(false)
         showHome(t.url.isBlank())
         refreshBar(); refreshTabPill(); trimSessions(); saveTabsSoon()
         applySite()
@@ -857,12 +862,19 @@ class MainActivity : Activity() {
             return
         }
         if (gecko.session !== s) {
+            // hold a picture of the page we're switching to over the view while it redraws,
+            // so there's no solid-colour flash or flicker (popups opening and closing did this twice)
+            val pic = tabs.firstOrNull { it.session === s }?.thumb
+            if (pic != null && ::switchCover.isInitialized) {
+                switchCover.animate().cancel()
+                switchCover.setImageBitmap(pic); switchCover.alpha = 1f; switchCover.visibility = View.VISIBLE
+                switchCover.animate().alpha(0f).setStartDelay(220).setDuration(160).withEndAction { switchCover.visibility = View.GONE; switchCover.setImageDrawable(null) }.start()
+            }
             gecko.session?.let { runtime.webExtensionController.setTabActive(it, false) }
             gecko.releaseSession()
             gecko.coverUntilFirstPaint(Ui.theme.bg)
             gecko.setSession(s)
             runtime.webExtensionController.setTabActive(s, true)
-            gecko.alpha = 0.6f; gecko.animate().alpha(1f).setDuration(180).start()
         }
     }
 
@@ -1075,6 +1087,13 @@ class MainActivity : Activity() {
             override fun onLocationChange(session: GeckoSession, url: String?, perms: List<GeckoSession.PermissionDelegate.ContentPermission>, hasUserGesture: Boolean) {
                 if (url != null && url != "about:blank") t.url = url
                 if (t === active) { refreshBar(); applySite() }
+                if (url != null && t === active && payWords.containsMatchIn(url)) {
+                    val h = host(url)
+                    if (prefs.site("trust", h) != 1 && prefs.site("payhint", h) != 1) {
+                        prefs.setSite("payhint", h, 1)
+                        main.postDelayed({ toast("Paying here? If checkout fails, tap ⋯ › Pause here") }, 1200)
+                    }
+                }
                 // this site was last used as a desktop site: open it that way again
                 if (url != null && url.startsWith("http") && !t.desktop && prefs.site("desk", host(url)) == 1) main.post { if (!t.desktop) toggleDesktop(t) }
                 saveTabsSoon()
@@ -1622,10 +1641,11 @@ class MainActivity : Activity() {
     /** This site's own padding if it has one, otherwise your usual. */
     private fun sitePad(): Int = active?.url?.let { prefs.site("pad", host(it)) }?.takeIf { it >= 0 } ?: prefs.unfoldedPad
 
-    /** Puts back what this site remembers: side padding and text size. */
+    /** Puts back what this site remembers: side padding, text size, and paused protection. */
     private fun applySite() {
         applyPagePad()
         val h = active?.url?.let { host(it) } ?: ""
+        Gecko.pauseUblock(this, h.isNotBlank() && prefs.site("trust", h) == 1)
         val want = prefs.site("text", h).takeIf { it > 0 } ?: prefs.textSize
         val f = want / 100f
         if (runtime.settings.fontSizeFactor != f) runtime.settings.fontSizeFactor = f
@@ -1924,6 +1944,7 @@ class MainActivity : Activity() {
     // ============================================================ swipe down to refresh
 
     private lateinit var pullDot: TextView
+    private lateinit var switchCover: android.widget.ImageView
     private var pullArmed = false
 
     private fun showPull(p: Float) {
@@ -2302,6 +2323,18 @@ class MainActivity : Activity() {
         return r
     }
 
+    private val payWords = Regex("""(checkout|billing|payment|subscribe|upgrade|/cart|/pay\b|/plans?\b|purchase)""", RegexOption.IGNORE_CASE)
+
+    private fun setTrusted(t: Tab, on: Boolean) {
+        val h = host(t.url)
+        prefs.setSite("trust", h, if (on) 1 else -1)
+        t.session?.let { s -> try { if (on) runtime.contentBlockingController.addException(s) else runtime.contentBlockingController.removeException(s) } catch (_: Throwable) { } }
+        applySite()
+        closeSheet()
+        toast(if (on) "Protection paused on $h · reloading" else "Protection back on for $h")
+        t.session?.reload()
+    }
+
     private fun protectionCard(t: Tab?): View {
         val page = t != null && t.url.isNotBlank()
         val n = t?.blocked?.size ?: 0
@@ -2323,7 +2356,20 @@ class MainActivity : Activity() {
         }, 15f, bold = true))
         txt.addView(Ui.text(this, listOf(if (prefs.adBlock) "uBlock Origin on" else "Ad blocker off",
             if (prefs.strictTracking) "Strict tracking protection" else "Standard tracking protection").joinToString(" · "), 12.5f, color = Ui.SOFT).apply { setPadding(0, dp(2), 0, 0) })
+        txt.layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
         card.addView(txt)
+        if (page) {
+            val h = host(t!!.url)
+            val paused = prefs.site("trust", h) == 1
+            card.addView(Ui.text(this, if (paused) "Resume" else "Pause here", 13f, bold = true).apply {
+                background = if (paused) Ui.selectedChip(this@MainActivity) else Ui.chip(this@MainActivity)
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                contentDescription = if (paused) "Turn protection back on for this site" else "Pause protection on this site"
+                setOnClickListener { setTrusted(t, !paused) }; Ui.squish(this)
+            })
+            if (paused) (txt.getChildAt(0) as TextView).text = "Protection paused on $h"
+            else if (payWords.containsMatchIn(t.url)) (txt.getChildAt(1) as TextView).text = "Checkout acting up? Pause protection here, then try again."
+        }
         return card
     }
 
