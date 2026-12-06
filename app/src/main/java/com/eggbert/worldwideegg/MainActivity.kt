@@ -305,7 +305,7 @@ class MainActivity : Activity() {
         }
         root.addView(splitBar, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
         loadBuddy = Mascot(this, "walk").apply { visibility = View.GONE; alpha = 0f; elevation = dp(6).toFloat() }
-        root.addView(loadBuddy, FrameLayout.LayoutParams(dp(46), dp(56), Gravity.BOTTOM or Gravity.START))
+        root.addView(loadBuddy, FrameLayout.LayoutParams(dp(54), dp(70), Gravity.BOTTOM or Gravity.START))
 
         // invisible grip in the bottom-right corner: drag it in to pad the page on the unfolded screen
         padHandle = View(this).apply {
