@@ -117,10 +117,10 @@ object Gecko {
         }, { })
     }
 
-    fun newSession(desktop: Boolean, private: Boolean = false): GeckoSession = GeckoSession(
+    fun newSession(desktop: Boolean, private: Boolean = false, protect: Boolean = true): GeckoSession = GeckoSession(
         GeckoSessionSettings.Builder()
             .usePrivateMode(private)
-            .useTrackingProtection(true)
+            .useTrackingProtection(protect)
             .suspendMediaWhenInactive(false)
             .userAgentMode(if (desktop) GeckoSessionSettings.USER_AGENT_MODE_DESKTOP else GeckoSessionSettings.USER_AGENT_MODE_MOBILE)
             .viewportMode(if (desktop) GeckoSessionSettings.VIEWPORT_MODE_DESKTOP else GeckoSessionSettings.VIEWPORT_MODE_MOBILE)
@@ -145,6 +145,8 @@ class Tab(var url: String, var title: String = "", var lastUsed: Long = System.c
     /** Page language the engine detected, for Translate. */
     var pageLang: String? = null
     var translated = false
+    /** This tab's page runs with tracking protection off (you paused protection on the site). */
+    var unprotected = false
     /** Tracker sites blocked on the current page. */
     val blocked = HashSet<String>()
 

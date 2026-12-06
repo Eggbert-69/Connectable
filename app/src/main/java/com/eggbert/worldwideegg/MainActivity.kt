@@ -880,7 +880,8 @@ class MainActivity : Activity() {
 
     private fun ensureSession(t: Tab): GeckoSession {
         t.session?.let { return it }
-        val s = Gecko.newSession(t.desktop || prefs.desktopSites, t.private)
+        t.unprotected = prefs.site("trust", host(t.url)) == 1
+        val s = Gecko.newSession(t.desktop || prefs.desktopSites, t.private, !t.unprotected)
         attach(t, s)
         t.session = s
         s.open(runtime)
@@ -1096,6 +1097,11 @@ class MainActivity : Activity() {
                 }
                 // this site was last used as a desktop site: open it that way again
                 if (url != null && url.startsWith("http") && !t.desktop && prefs.site("desk", host(url)) == 1) main.post { if (!t.desktop) toggleDesktop(t) }
+                // protection follows the site: off on sites you paused, back on when you leave them (pop-ups keep their opener's)
+                if (url != null && url.startsWith("http") && t.parentId < 0) {
+                    val want = prefs.site("trust", host(url)) == 1
+                    if (want != t.unprotected) main.post { if (t.url == url && want != t.unprotected) restartSession(t) }
+                }
                 saveTabsSoon()
             }
             override fun onCanGoBack(session: GeckoSession, canGoBack: Boolean) { t.canGoBack = canGoBack }
@@ -1113,7 +1119,8 @@ class MainActivity : Activity() {
                 val nt = Tab(uri)
                 nt.parentId = t.id
                 nt.private = t.private
-                val ns = Gecko.newSession(t.desktop || prefs.desktopSites, t.private)
+                nt.unprotected = t.unprotected   // checkout pop-ups follow the page that opened them
+                val ns = Gecko.newSession(t.desktop || prefs.desktopSites, t.private, !t.unprotected)
                 attach(nt, ns)
                 nt.session = ns
                 tabs.add((tabs.indexOf(t) + 1).coerceIn(0, tabs.size), nt)
@@ -2328,11 +2335,9 @@ class MainActivity : Activity() {
     private fun setTrusted(t: Tab, on: Boolean) {
         val h = host(t.url)
         prefs.setSite("trust", h, if (on) 1 else -1)
-        t.session?.let { s -> try { if (on) runtime.contentBlockingController.addException(s) else runtime.contentBlockingController.removeException(s) } catch (_: Throwable) { } }
-        applySite()
         closeSheet()
         toast(if (on) "Protection paused on $h · reloading" else "Protection back on for $h")
-        t.session?.reload()
+        restartSession(t)
     }
 
     private fun protectionCard(t: Tab?): View {
@@ -3799,6 +3804,13 @@ class MainActivity : Activity() {
                 } catch (_: Exception) { main.post { toast("Couldn't save this page") } }
             }.start()
         }, { main.post { toast("Couldn't save this page") } })
+    }
+
+    /** Reopens the tab's page in a fresh session (new desktop or protection setting). */
+    private fun restartSession(t: Tab) {
+        t.session?.let { s -> if (gecko.session === s) gecko.releaseSession(); s.close() }
+        t.session = null; t.stateJson = null
+        select(t)
     }
 
     private fun toggleDesktop(t: Tab) {
