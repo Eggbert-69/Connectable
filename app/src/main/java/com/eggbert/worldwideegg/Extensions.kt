@@ -149,7 +149,7 @@ object Extensions {
         return "https://addons.mozilla.org/firefox/downloads/latest/${m.groupValues[1]}/latest.xpi"
     }
 
-    private fun isCancel(t: Throwable): Boolean =
+    private fun isCancel(t: Throwable?): Boolean =
         (t as? WebExtension.InstallException)?.code == WebExtension.InstallException.ErrorCodes.ERROR_USER_CANCELED
 
     // ------------------------------------------------------------------ managing
