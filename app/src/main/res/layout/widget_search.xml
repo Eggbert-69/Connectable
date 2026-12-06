@@ -7,8 +7,8 @@
     <LinearLayout android:id="@+id/search" android:layout_width="match_parent" android:layout_height="50dp"
         android:orientation="horizontal" android:gravity="center_vertical" android:paddingStart="16dp" android:paddingEnd="8dp"
         android:background="@drawable/widget_pill">
-        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="⌕" android:textSize="20sp"
-            android:textColor="#FFF1DC" android:textStyle="bold" />
+        <ImageView android:layout_width="22dp" android:layout_height="22dp" android:src="@drawable/sp_search"
+            android:tint="#FFF1DC" android:contentDescription="Search" />
         <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:layout_marginStart="10dp"
             android:text="Search or type a URL" android:maxLines="1" android:ellipsize="end" android:textSize="15sp" android:textColor="#CCFFF1DC" />
         <TextView android:id="@+id/engine" android:layout_width="34dp" android:layout_height="34dp" android:gravity="center"

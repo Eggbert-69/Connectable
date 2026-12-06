@@ -243,8 +243,10 @@ object Ui {
         cornerRadius = dp(c, radiusDp * cornerScale); setColor(withAlpha(theme.accent, 0x55)); setStroke(dpi(c, 1), theme.accent)
     }
 
+    /** Text, with any symbols in it drawn as Soft Plug icons (see [Icons]). */
     fun text(c: Context, s: CharSequence, size: Float, bold: Boolean = false, color: Int = TEXT) = TextView(c).apply {
-        text = s; textSize = size; typeface = typeface(bold); setTextColor(color)
+        textSize = size; typeface = typeface(bold); setTextColor(color)
+        Icons.set(this, s)
         setShadowLayer(5f, 0f, 1f, Color.parseColor("#80000000"))
     }
 
@@ -263,6 +265,45 @@ object Ui {
             }
             val px = dpi(c, sizeDp)
             layoutParams = LinearLayout.LayoutParams(px, px)
+        }
+    }
+
+    /**
+     * Old-TV switch-off: the picture brightens as it squashes into a thin glowing line,
+     * the line shrinks to a dot, and the dot fades out. Calls [end] when it's gone.
+     */
+    fun tvOff(v: View, end: () -> Unit) {
+        v.animate().cancel()
+        v.isEnabled = false
+        v.pivotX = v.width / 2f; v.pivotY = v.height / 2f
+        val glow = android.graphics.drawable.ColorDrawable(Color.WHITE).apply { alpha = 0 }
+        v.foreground = glow
+        val minY = (dp(v.context, 2.5f) / v.height.coerceAtLeast(1)).coerceAtMost(0.05f)
+        android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 460
+            interpolator = android.view.animation.LinearInterpolator()
+            addUpdateListener { va ->
+                val f = va.animatedValue as Float
+                if (f < 0.5f) {
+                    // squash top and bottom together, getting brighter
+                    val p = f / 0.5f
+                    val e = p * p * (3 - 2 * p)
+                    v.scaleY = 1f - e * (1f - minY)
+                    v.scaleX = 1f + 0.05f * e
+                    glow.alpha = (e * 245).toInt()
+                } else {
+                    // the bright line pulls in to a dot and fades
+                    val p = (f - 0.5f) / 0.5f
+                    val e = p * p
+                    v.scaleY = minY
+                    v.scaleX = (1.05f * (1f - e)).coerceAtLeast(0.004f)
+                    v.alpha = if (p < 0.6f) 1f else 1f - (p - 0.6f) / 0.4f
+                }
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(a: android.animation.Animator) { end() }
+            })
+            start()
         }
     }
 

@@ -104,17 +104,17 @@ class GlanceWidget : AppWidgetProvider() {
             DuetListener.items(c).firstOrNull()?.let { d ->
                 val claude = DuetListener.pkg(c)?.let { c.packageManager.getLaunchIntentForPackage(it) }
                 val tap = claude?.let { PendingIntent.getActivity(c, id * 100 + 41, it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT) } ?: open
-                rows += ListWidget.Row("✳ " + d.title.ifBlank { "Claude Duet" }, d.text, null, tap)
+                rows += ListWidget.Row(d.title.ifBlank { "Claude Duet" }, d.text, null, tap)
             }
             Reminders.all(c).firstOrNull()?.let { r ->
                 val whenText = java.time.Instant.ofEpochMilli(r.at).atZone(java.time.ZoneId.systemDefault())
                     .format(java.time.format.DateTimeFormatter.ofPattern("EEE h:mm a"))
-                rows += ListWidget.Row("⏰ " + r.title.ifBlank { host(r.url) }, whenText, r.url,
+                rows += ListWidget.Row("Reminder · " + r.title.ifBlank { host(r.url) }, whenText, r.url,
                     ListWidget.activity(c, id * 100 + 42, Intent(Intent.ACTION_VIEW, Uri.parse(r.url))))
             }
             val later = PageList(c, "parked", 2000).items
             later.firstOrNull()?.let { p ->
-                rows += ListWidget.Row("⏸ Later · ${later.size}", p.label, p.url,
+                rows += ListWidget.Row("Later · ${later.size}", p.label, p.url,
                     ListWidget.activity(c, id * 100 + 43, Intent(Intent.ACTION_VIEW, Uri.parse(p.url))))
             }
             val today = java.time.LocalDate.now().format(java.time.format.DateTimeFormatter.ofPattern("EEEE, MMM d"))

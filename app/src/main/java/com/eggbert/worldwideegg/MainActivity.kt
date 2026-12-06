@@ -91,6 +91,7 @@ class MainActivity : Activity() {
     private lateinit var engineChip: TextView
     private lateinit var urlField: EditText
     private lateinit var starBtn: TextView
+    private lateinit var shieldBtn: TextView
     private lateinit var menuBtn: TextView
     private lateinit var suggestScroll: CappedScroll
     private lateinit var suggestList: LinearLayout
@@ -440,13 +441,20 @@ class MainActivity : Activity() {
             setOnClickListener { toggleBookmark() }
             Ui.squish(this)
         }
+        // protection, one tap: pauses it on this site (remembered), tap again to turn it back on
+        shieldBtn = Ui.text(this, "⛨", 19f).apply {
+            gravity = Gravity.CENTER; layoutParams = LinearLayout.LayoutParams(dp(38), dp(40))
+            setOnClickListener { active?.takeIf { it.url.isNotBlank() }?.let { setTrusted(it, !paused(it)) } }
+            setOnLongClickListener { showSheet("Protection") { it.addView(protectionCard(active)) }; true }
+            Ui.squish(this)
+        }
         menuBtn = Ui.text(this, "⋯", 22f, bold = true).apply {
             gravity = Gravity.CENTER; layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
             setOnClickListener { showMenu() }
             setOnLongClickListener { holdArc() }
             Ui.squish(this)
         }
-        barFull.addView(engineChip); barFull.addView(urlField); barFull.addView(starBtn); barFull.addView(menuBtn)
+        barFull.addView(engineChip); barFull.addView(urlField); barFull.addView(shieldBtn); barFull.addView(starBtn); barFull.addView(menuBtn)
         barHolder.addView(barFull, FrameLayout.LayoutParams(MATCH_PARENT, dp(54)))
 
         findBar = LinearLayout(this).apply {
@@ -597,12 +605,21 @@ class MainActivity : Activity() {
         if (!urlField.hasFocus()) {
             urlField.setText(if (t == null || t.url.isBlank()) "" else host(t.url))
         }
-        barMini.text = when {
+        Icons.set(barMini, when {
             t == null || t.url.isBlank() -> if (t?.private == true) "Privacy · New tab" else "New tab"
-            else -> (if (t.private) "🕶 " else "") + (if (t.url.startsWith("https") && t.secure) "🔒 " else if (t.url.startsWith("http:")) "⚠ " else "") + host(t.url)
+            else -> (if (t.private) "🕶 " else "") + (if (paused(t)) "⛉ " else "") +
+                (if (t.url.startsWith("https") && t.secure) "🔒 " else if (t.url.startsWith("http:")) "⚠ " else "") + host(t.url)
+        })
+        Icons.set(starBtn, if (t != null && bookmarks.contains(t.url)) "★" else "☆")
+        val onPage = t != null && t.url.isNotBlank()
+        shieldBtn.visibility = if (onPage) View.VISIBLE else View.GONE
+        if (onPage) {
+            val off = paused(t)
+            // on a checkout page the shield wears the accent colour, so it's easy to find if payment acts up
+            shieldBtn.setTextColor(if (off) Color.parseColor("#F5A524") else if (payWords.containsMatchIn(t!!.url)) Ui.ACCENT else Ui.TEXT)
+            Icons.set(shieldBtn, if (off) "⛉" else "⛨")
+            shieldBtn.contentDescription = if (off) "Protection paused here. Tap to turn it back on." else "Protection on. Tap to pause it on this site."
         }
-        starBtn.text = if (t != null && bookmarks.contains(t.url)) "★" else "☆"
-        starBtn.setTextColor(if (starBtn.text == "★") Ui.LABEL else Ui.TEXT)
         engineChip.text = prefs.engineLetter
         val p = t?.progress ?: 100
         if (p in 1..99) {
@@ -916,9 +933,30 @@ class MainActivity : Activity() {
         refreshTabPill(); saveTabsSoon()
     }
 
+    /** Closes the tab you're looking at like an old TV switching off, instead of just cutting to the next page. */
+    private fun closeTabOnScreen(t: Tab) {
+        if (t !== active || homeWrap.visibility == View.VISIBLE || grid != null || gecko.width == 0) { closeTab(t); return }
+        capture {
+            val bmp = t.thumb
+            if (bmp == null || !tabs.contains(t)) { closeTab(t); return@capture }
+            val at = root.indexOfChild(gecko) + 1
+            val lp = { FrameLayout.LayoutParams(gecko.width, gecko.height, Gravity.TOP).apply { topMargin = (gecko.layoutParams as FrameLayout.LayoutParams).topMargin } }
+            val tube = View(this).apply { setBackgroundColor(Color.BLACK) }
+            val img = android.widget.ImageView(this).apply { setImageBitmap(bmp); scaleType = android.widget.ImageView.ScaleType.FIT_XY }
+            root.addView(tube, at, lp()); root.addView(img, at + 1, lp())
+            closeTab(t)
+            img.post {
+                Ui.tvOff(img) {
+                    root.removeView(img)
+                    tube.animate().alpha(0f).setDuration(220).withEndAction { root.removeView(tube) }.start()
+                }
+            }
+        }
+    }
+
     /** DuckDuckGo-style fire button: closes every tab and wipes history, cookies and site data. */
     private fun confirmFire() {
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("🔥 Burn everything?")
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Burn everything?")
             .setMessage("Closes all ${tabs.size} tabs and clears history, cookies, site data and cache. You'll be signed out of websites.\n\nPrivacy mode's saved tabs are burned too. Bookmarks, Later tabs, autofill and your settings stay.")
             .setPositiveButton("Burn") { _, _ -> fire() }
             .setNegativeButton("Cancel", null).show()
@@ -936,7 +974,7 @@ class MainActivity : Activity() {
         runtime.storageController.clearData(StorageController.ClearFlags.ALL)
         newTab("", select = true)
         saveTabs()
-        toast("🔥 All clear")
+        toast("All clear")
     }
 
     private fun unpark(p: Page) {
@@ -1014,7 +1052,7 @@ class MainActivity : Activity() {
             toast("Set up a fingerprint, face or screen lock to use Privacy mode"); return
         }
         android.hardware.biometrics.BiometricPrompt.Builder(this)
-            .setTitle("🕶 Privacy mode")
+            .setTitle("Privacy mode")
             .setSubtitle("Unlock your private tabs")
             .setAllowedAuthenticators(auth)
             .build()
@@ -1139,7 +1177,7 @@ class MainActivity : Activity() {
                 showContextMenu(t, element)
             }
             override fun onExternalResponse(session: GeckoSession, response: WebResponse) { Downloads.save(this@MainActivity, response) }
-            override fun onCloseRequest(session: GeckoSession) { closeTab(t) }
+            override fun onCloseRequest(session: GeckoSession) { closeTabOnScreen(t) }
             override fun onCrash(session: GeckoSession) { recover(t) }
             override fun onKill(session: GeckoSession) { recover(t) }
         }
@@ -1253,7 +1291,7 @@ class MainActivity : Activity() {
             glanceShown -> showGlance(false)
             urlField.hasFocus() -> hideKeyboard()
             t?.canGoBack == true -> t.session?.goBack()
-            t != null && t.parentId >= 0 && tabs.any { it.id == t.parentId } -> closeTab(t)
+            t != null && t.parentId >= 0 && tabs.any { it.id == t.parentId } -> closeTabOnScreen(t)
             // nothing left to go back to on this page: go to the home screen instead of leaving the app
             t != null && t.url.isNotBlank() -> backToHome(t)
             else -> moveTaskToBack(true)
@@ -1423,8 +1461,13 @@ class MainActivity : Activity() {
         capture { openGrid() }
     }
 
-    private fun openGrid() {
+    /** The tab grid's cards and scroller, so a rebuild can slide cards from where they were. */
+    private val gridCards = HashMap<Long, View>()
+    private var gridScroll: ScrollView? = null
+
+    private fun openGrid(zoomIn: Boolean = true) {
         if (grid != null) return
+        gridCards.clear()
         val rootW = root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
         val rootH = root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
         val cols = when { rootW >= dp(840) -> 4; rootW >= dp(560) -> 3; else -> 2 }
@@ -1485,7 +1528,8 @@ class MainActivity : Activity() {
                 frame.addView(Ui.text(this, "×", 18f, bold = true).apply {
                     gravity = Gravity.CENTER
                     background = android.graphics.drawable.GradientDrawable().apply { shape = android.graphics.drawable.GradientDrawable.OVAL; setColor(Color.parseColor("#B3000000")) }
-                    setOnClickListener { closeTab(t); rebuildGrid() }
+                    // switches off like an old TV, then the others slide over to fill the gap
+                    setOnClickListener { Ui.tvOff(card) { closeTab(t); rebuildGrid() } }
                 }, FrameLayout.LayoutParams(dp(30), dp(30), Gravity.TOP or Gravity.END).apply { setMargins(0, dp(8), dp(8), 0) })
                 card.addView(frame, LinearLayout.LayoutParams(MATCH_PARENT, thumbH))
                 val label = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(4), dp(7), dp(4), 0) }
@@ -1497,12 +1541,14 @@ class MainActivity : Activity() {
                 card.setOnClickListener { closeGrid(t) }
                 card.setOnTouchListener(Swipe(card) { closeTab(t, park = true); toast("Parked"); rebuildGrid() })
                 cardViews[t.id] = frame
+                gridCards[t.id] = card
                 row.addView(card)
             }
             col.addView(row)
         }
         val scroll = ScrollView(this).apply { addView(col); isVerticalScrollBarEnabled = false }
         overlay.addView(scroll, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        gridScroll = scroll
 
         // bottom bar
         val bar = LinearLayout(this).apply {
@@ -1522,6 +1568,7 @@ class MainActivity : Activity() {
 
         root.addView(overlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         grid = overlay
+        if (!zoomIn) { overlay.alpha = 1f; return }
 
         // scroll so the current tab is in view, then zoom out from the page into its card
         overlay.post {
@@ -1585,11 +1632,32 @@ class MainActivity : Activity() {
         anim.start()
     }
 
+    /** Redraws the tab grid in place: same scroll spot, and cards glide from their old places to their new ones. */
     private fun rebuildGrid() {
         val g = grid ?: return
+        val before = HashMap<Long, IntArray>()
+        gridCards.forEach { (id, v) -> if (v.isAttachedToWindow) before[id] = IntArray(2).also { v.getLocationInWindow(it) } }
+        val sy = gridScroll?.scrollY ?: 0
         root.removeView(g); grid = null
-        openGrid()
-        grid?.alpha = 1f
+        openGrid(zoomIn = false)
+        val sc = gridScroll ?: return
+        sc.viewTreeObserver.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                sc.viewTreeObserver.removeOnPreDrawListener(this)
+                sc.scrollTo(0, sy)
+                gridCards.forEach { (id, v) ->
+                    val old = before[id] ?: return@forEach
+                    val now = IntArray(2).also { v.getLocationInWindow(it) }
+                    val dx = (old[0] - now[0]).toFloat(); val dy = (old[1] - now[1]).toFloat()
+                    if (dx != 0f || dy != 0f) {
+                        v.translationX = dx; v.translationY = dy
+                        v.animate().translationX(0f).translationY(0f).setDuration(340)
+                            .setInterpolator(android.view.animation.DecelerateInterpolator(1.8f)).start()
+                    }
+                }
+                return true
+            }
+        })
     }
 
     /** Leaves the tab view, zooming into [t] (or just fading when null). */
@@ -1792,7 +1860,7 @@ class MainActivity : Activity() {
             from == to -> toast("This page is already in ${java.util.Locale(to).displayLanguage}")
             st != null && from != null -> {
                 toast("Translating from ${java.util.Locale(from).displayLanguage}… (the first time downloads that language to your phone)")
-                st.translate(from, to, null).accept({ main.post { t.translated = true; toast("Translated · tap 🌐 again for the original") } },
+                st.translate(from, to, null).accept({ main.post { t.translated = true; toast("Translated · tap Translate again for the original") } },
                     { main.post { googleTranslate(t, to) } })
             }
             else -> googleTranslate(t, to)
@@ -1924,7 +1992,7 @@ class MainActivity : Activity() {
         toast("Saving for offline…")
         Thread {
             val a = try { Reader.saveOffline(this, url) } catch (_: Throwable) { null }
-            main.post { toast(if (a != null) "📥 Saved · read it any time in ⋯ › Offline" else "Couldn't save this page for offline. It works best on articles.") }
+            main.post { toast(if (a != null) "Saved · read it any time in the menu › Offline" else "Couldn't save this page for offline. It works best on articles.") }
         }.start()
     }
 
@@ -2016,17 +2084,17 @@ class MainActivity : Activity() {
         return if (t != null) listOf(
             Triple("←", "Back") { closeSheet(); if (t.canGoBack) t.session?.goBack() else toast("Nothing to go back to"); Unit },
             Triple(if (bookmarks.contains(t.url)) "★" else "☆", "Bookmark") { closeSheet(); toggleBookmark(); Unit },
-            Triple("⌕", "Find") { closeSheet(); startFind(); Unit },
+            Triple(if (paused(t)) "⛉" else "🛡", if (paused(t)) "Resume" else "Pause") { setTrusted(t, !paused(t)); Unit },
             Triple("⇪", "Share") { closeSheet(); share(t.url); Unit },
-            Triple("↺", "History") { showHistory(); Unit },
-            Triple("⋯", "Everything") { showFullMenu(); Unit },
+            Triple("⧉", "Tabs") { showTabs(); Unit },
+            Triple("⋯", "More") { showPopMenu(); Unit },
         ) else listOf(
             Triple("＋", "New tab") { closeSheet(); newTab("", select = true); Unit },
             Triple("⧉", "Tabs") { showTabs(); Unit },
-            Triple("★", "Bookmarks") { showBookmarks(); Unit },
+            Triple("☆", "Bookmarks") { showBookmarks(); Unit },
             Triple("↺", "History") { showHistory(); Unit },
             Triple("🕶", if (privacyMode) "Lock privacy" else "Privacy") { closeSheet(); togglePrivacy(); Unit },
-            Triple("⋯", "Everything") { showFullMenu(); Unit },
+            Triple("⋯", "More") { showPopMenu(); Unit },
         )
     }
 
@@ -2119,10 +2187,9 @@ class MainActivity : Activity() {
         close.rotation = -90f; close.animate().rotation(0f).setDuration(260).setInterpolator(Ui.softBounce).start()
     }
 
-    /** C · Corner pop-over: a small glass card above the bar's ⋯, on the right. */
+    /** C · Corner pop-over: the whole menu as one small glass card above the bar's ⋯, on the right. */
     private fun showPopMenu(animate: Boolean = true) {
         val scrim = menuLayer("#4D000000", animate)
-        val t = active?.takeIf { it.url.isNotBlank() }
         val w = root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
         val h = root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
         val panel = CappedColumn(this).apply {
@@ -2132,56 +2199,12 @@ class MainActivity : Activity() {
             elevation = dp(16).toFloat()
             maxHeight = (h - statusInset - bottomInset - dp(96)).coerceAtLeast(dp(240))
         }
-        if (t != null) {
-            val nav = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            val navs: List<Pair<String, () -> Unit>> = listOf(
-                "←" to { closeSheet(); if (t.canGoBack) t.session?.goBack() else toast("Nothing to go back to"); Unit },
-                "→" to { closeSheet(); if (t.canGoForward) t.session?.goForward() else toast("Nothing ahead"); Unit },
-                "⟳" to { closeSheet(); t.session?.reload(); Unit },
-                (if (bookmarks.contains(t.url)) "★" else "☆") to { closeSheet(); toggleBookmark(); Unit },
-            )
-            navs.forEachIndexed { i, (icon, act) ->
-                nav.addView(Ui.text(this, icon, 20f, bold = true, color = if (i == 3) Ui.ACCENT else Ui.TEXT).apply {
-                    gravity = Gravity.CENTER; background = Ui.chip(this@MainActivity, radiusDp = 16f)
-                    layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }
-                    setOnClickListener { act() }; Ui.squish(this)
-                })
-            }
-            panel.addView(nav)
-        }
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val rows = ArrayList<Pair<String, () -> Unit>>()
-        rows += "＋   New tab" to { closeSheet(); newTab("", select = true); Unit }
-        rows += "⧉   Tabs" to { showTabs(); Unit }
-        rows += "★   Bookmarks" to { showBookmarks(); Unit }
-        rows += "↺   History" to { showHistory(); Unit }
-        if (t != null) {
-            rows += "⌕   Find in page" to { closeSheet(); startFind(); Unit }
-            rows += "⇪   Share" to { closeSheet(); share(t.url); Unit }
-            rows += "▭   ${if (t.desktop) "Mobile site" else "Desktop site"}" to { closeSheet(); toggleDesktop(t); Unit }
-            rows += "📖   Reader mode" to { showReader(t); Unit }
-            rows += "⏰   Remind me" to { showRemind(t); Unit }
-            rows += "🌐   ${if (t.translated) "Show original" else "Translate"}" to { translatePage(t); Unit }
-        }
-        rows += "🕶   ${if (privacyMode) "Lock privacy" else "Privacy"}" to { closeSheet(); togglePrivacy(); Unit }
-        rows.forEach { (label, act) ->
-            list.addView(Ui.text(this, label, 15f).apply {
-                setPadding(dp(14), dp(12), dp(14), dp(12)); isClickable = true
-                setOnClickListener { act() }; Ui.squish(this)
-            })
-        }
-        list.addView(Ui.text(this, "SEARCH WITH", 11f, bold = true, color = Ui.LABEL).apply { letterSpacing = 0.25f; setPadding(dp(14), dp(10), dp(14), dp(2)) })
-        list.addView(chips(Prefs.engineNames.toList(), prefs.engine) {
-            prefs.engine = it; refreshBar(); refreshHome(); showPopMenu(false)
-        })
-        list.addView(Ui.text(this, "⚙   All settings", 15f, bold = true).apply {
-            setPadding(dp(14), dp(12), dp(14), dp(12)); isClickable = true
-            setOnClickListener { showFullMenu() }; Ui.squish(this)
-        })
+        fillMenu(list, perRow = 4)
         panel.addView(ScrollView(this).apply { addView(list); isVerticalScrollBarEnabled = false },
             LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         val side = ((w - barWidth()) / 2).coerceAtLeast(0) + dp(8)
-        scrim.addView(panel, FrameLayout.LayoutParams(minOf(w - dp(24), dp(290)), WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply {
+        scrim.addView(panel, FrameLayout.LayoutParams(minOf(w - dp(24), dp(340)), WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply {
             bottomMargin = bottomInset + dp(10) + dp(54) + dp(8); marginEnd = side
         })
         if (animate) {
@@ -2193,73 +2216,140 @@ class MainActivity : Activity() {
         }
     }
 
-    // ============================================================ menu (one flat panel)
+    // ============================================================ menu (one flat level: no sub-menus)
 
     private fun showFullMenu(animate: Boolean = true) {
-        val t = active
-        val update = Updater.available(this)
         showSheet("Connectable", animate = animate) { list ->
-            if (update != null) list.addView(pageRow(null, "⬆  Install update", "Build ${update.build} is ready",
-                onClick = { installUpdate(update) }, onSwipe = null, highlight = true))
-
-            // one-tap actions
-            val acts = ArrayList<Triple<String, String, () -> Unit>>()
-            val page = t != null && t.url.isNotBlank()
-            if (page) {
-                acts += Triple("←", "Back") { closeSheet(); if (t!!.canGoBack) t.session?.goBack() else toast("Nothing to go back to"); Unit }
-                acts += Triple("→", "Forward") { closeSheet(); if (t!!.canGoForward) t.session?.goForward() else toast("Nothing ahead"); Unit }
-                acts += Triple("⟳", "Reload") { closeSheet(); t!!.session?.reload(); Unit }
-            }
-            acts += Triple("＋", "New tab") { closeSheet(); newTab("", select = true); Unit }
-            acts += Triple("🕶", if (privacyMode) "Lock privacy" else "Privacy") { closeSheet(); togglePrivacy() }
-            acts += Triple("🔥", "Fire") { closeSheet(); confirmFire() }
-            acts += Triple("⧉", "Tabs") { showTabs() }
-            acts += Triple("★", "Bookmarks") { showBookmarks() }
-            acts += Triple("↺", "History") { showHistory() }
-            if (page) {
-                acts += Triple("⌕", "Find") { closeSheet(); startFind() }
-                acts += Triple("⇪", "Share") { closeSheet(); share(t!!.url) }
-                acts += Triple("⧉", "Copy link") { closeSheet(); copy(t!!.url) }
-                acts += Triple("▭", if (t!!.desktop) "Mobile" else "Desktop") { closeSheet(); toggleDesktop(t) }
-                acts += Triple("⌂", "Home screen") { closeSheet(); addShortcut(t) }
-                acts += Triple("⎙", "Save PDF") { closeSheet(); savePdf(t) }
-                acts += Triple("📖", "Reader") { showReader(t!!) }
-                acts += Triple("⏰", "Remind me") { showRemind(t!!) }
-                acts += Triple("📥", "Save offline") { saveOffline(t!!) }
-                acts += Triple("🌐", if (t!!.translated) "Original" else "Translate") { translatePage(t!!) }
-                if (root.width >= dp(560)) acts += Triple("◫", if (splitTab != null) "End split" else "Split view") { if (splitTab != null) { closeSheet(); exitSplit() } else pickSplit() }
-            }
-            acts += Triple("📚", "Offline") { showOffline() }
-            acts += Triple("✨", "Autofill") { showAutofill() }
-            acts += Triple("⇩", "Downloads") {
-                closeSheet()
-                try { startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Exception) { toast("No downloads app found") }
-            }
             val wide = (root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels) >= dp(560)
-            val perRow = if (wide) 7 else 4
-            acts.chunked(perRow).forEach { chunk ->
-                val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(2), dp(2), dp(2), dp(2)) }
-                chunk.forEach { (icon, label, act) ->
-                    val b = LinearLayout(this).apply {
-                        orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
-                        background = Ui.chip(this@MainActivity, radiusDp = 20f)
-                        setPadding(0, dp(10), 0, dp(10)); isClickable = true
-                        setOnClickListener { act() }
-                        layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) }
-                    }
-                    b.addView(Ui.text(this, icon, 22f, bold = true).apply { gravity = Gravity.CENTER })
-                    b.addView(Ui.text(this, label, 12f, color = Ui.SOFT).apply { gravity = Gravity.CENTER; maxLines = 1 })
-                    Ui.squish(b)
-                    r.addView(b)
-                }
-                repeat(perRow - chunk.size) { r.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f)) }
-                list.addView(r)
-            }
-
-            // protection at a glance, then the way into Settings
-            list.addView(protectionCard(t))
-            list.addView(settingsRow("⚙", Color.parseColor("#6A5A60"), "Settings", "Search, pages, privacy, look & feel, and more") { showSettings() })
+            fillMenu(list, perRow = if (wide) 6 else 4)
         }
+    }
+
+    private fun paused(t: Tab?): Boolean {
+        val h = t?.url?.takeIf { it.isNotBlank() }?.let { host(it) } ?: return false
+        return h.isNotBlank() && prefs.site("trust", h) == 1
+    }
+
+    /**
+     * Everything the menu offers, on one level: nav icons on top, the protection switch,
+     * then every action as a tile. No drop-downs, nothing nested; Settings is the only way deeper.
+     */
+    private fun fillMenu(list: LinearLayout, perRow: Int) {
+        val t = active
+        val page = t != null && t.url.isNotBlank()
+        Updater.available(this)?.let { update ->
+            list.addView(pageRow(null, "⬆  Install update", "Build ${update.build} is ready",
+                onClick = { installUpdate(update) }, onSwipe = null, highlight = true))
+        }
+
+        // 1 · the things you reach for most, icon-only
+        val navs = ArrayList<Pair<String, () -> Unit>>()
+        if (page) {
+            navs += "←" to { closeSheet(); if (t!!.canGoBack) t.session?.goBack() else toast("Nothing to go back to"); Unit }
+            navs += "→" to { closeSheet(); if (t!!.canGoForward) t.session?.goForward() else toast("Nothing ahead"); Unit }
+            navs += "⟳" to { closeSheet(); t!!.session?.reload(); Unit }
+            navs += (if (bookmarks.contains(t!!.url)) "★" else "☆") to { closeSheet(); toggleBookmark(); Unit }
+            navs += "⇪" to { closeSheet(); share(t.url); Unit }
+        } else {
+            navs += "＋" to { closeSheet(); newTab("", select = true); Unit }
+            navs += "⧉" to { showTabs(); Unit }
+            navs += "☆" to { showBookmarks(); Unit }
+            navs += "↺" to { showHistory(); Unit }
+        }
+        val nav = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        navs.forEach { (icon, act) ->
+            nav.addView(Ui.text(this, icon, 20f, bold = true).apply {
+                gravity = Gravity.CENTER; background = Ui.chip(this@MainActivity, radiusDp = 16f)
+                layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }
+                setOnClickListener { act() }; Ui.squish(this)
+            })
+        }
+        list.addView(nav)
+
+        // 2 · protection: one tap pauses it on this site (and it stays paused here until you turn it back on)
+        if (page) list.addView(protectionSwitch(t!!))
+
+        // 3 · every action, as tiles
+        val acts = ArrayList<Triple<String, String, () -> Unit>>()
+        acts += Triple("＋", "New tab") { closeSheet(); newTab("", select = true); Unit }
+        acts += Triple("⧉", "Tabs") { showTabs(); Unit }
+        if (page) {
+            acts += Triple("⌕", "Find") { closeSheet(); startFind(); Unit }
+            acts += Triple("▭", if (t!!.desktop) "Mobile" else "Desktop") { closeSheet(); toggleDesktop(t); Unit }
+            acts += Triple("📖", "Reader") { showReader(t!!); Unit }
+            acts += Triple("🌐", if (t!!.translated) "Original" else "Translate") { translatePage(t!!); Unit }
+            acts += Triple("⏰", "Remind me") { showRemind(t!!); Unit }
+            acts += Triple("📥", "Offline") { saveOffline(t!!); Unit }
+            acts += Triple("⎘", "Copy link") { closeSheet(); copy(t!!.url); Unit }
+            acts += Triple("⎙", "PDF") { closeSheet(); savePdf(t); Unit }
+            acts += Triple("⌂", "Home screen") { closeSheet(); addShortcut(t); Unit }
+            if (root.width >= dp(560)) acts += Triple("◫", if (splitTab != null) "End split" else "Split") { if (splitTab != null) { closeSheet(); exitSplit() } else pickSplit() }
+        }
+        acts += Triple("☆", "Bookmarks") { showBookmarks(); Unit }
+        acts += Triple("↺", "History") { showHistory(); Unit }
+        acts += Triple("⇩", "Downloads") {
+            closeSheet()
+            try { startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Exception) { toast("No downloads app found") }
+        }
+        acts += Triple("📚", "Saved") { showOffline(); Unit }
+        acts += Triple("✨", "Autofill") { showAutofill(); Unit }
+        acts += Triple("🕶", if (privacyMode) "Lock" else "Privacy") { closeSheet(); togglePrivacy(); Unit }
+        acts += Triple("🔥", "Fire") { closeSheet(); confirmFire(); Unit }
+        acts += Triple("⚙", "Settings") { showSettings(); Unit }
+        acts.chunked(perRow).forEach { chunk ->
+            val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            chunk.forEach { (icon, label, act) ->
+                val b = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+                    background = Ui.chip(this@MainActivity, radiusDp = 18f)
+                    setPadding(0, dp(9), 0, dp(8)); isClickable = true
+                    contentDescription = label
+                    setOnClickListener { act() }
+                    layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }
+                }
+                b.addView(Ui.text(this, icon, 19f, bold = true).apply { gravity = Gravity.CENTER; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO })
+                b.addView(Ui.text(this, label, 11f, color = Ui.SOFT).apply { gravity = Gravity.CENTER; maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(2), dp(3), dp(2), 0) })
+                Ui.squish(b)
+                r.addView(b)
+            }
+            repeat(perRow - chunk.size) { r.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f)) }
+            list.addView(r)
+        }
+    }
+
+    /** A big switch: tap anywhere on it to pause or resume protection on this site. */
+    private fun protectionSwitch(t: Tab): View {
+        val h = host(t.url)
+        val off = paused(t)
+        val n = t.blocked.size
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; isClickable = true
+            background = if (off) Ui.chip(this@MainActivity, Color.parseColor("#33F5A524"), 18f) else Ui.selectedChip(this@MainActivity, 18f)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(3), dp(6), dp(3), dp(6)) }
+            contentDescription = if (off) "Protection paused on $h. Tap to turn it back on." else "Protection on. Tap to pause it on $h."
+            setOnClickListener { setTrusted(t, !off) }
+        }
+        row.addView(Ui.text(this, if (off) "⛉" else "🛡", 22f))
+        val txt = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(10), 0, dp(8), 0); layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f) }
+        txt.addView(Ui.text(this, if (off) "Paused on $h" else "Protection on", 14.5f, bold = true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
+        txt.addView(Ui.text(this, when {
+            off -> "Stays off here until you tap again"
+            payWords.containsMatchIn(t.url) -> "Checkout acting up? Tap to pause here"
+            n > 0 -> "$n tracker${if (n == 1) "" else "s"} blocked · tap to pause here"
+            else -> "Tap to pause on this site"
+        }, 12f, color = Ui.SOFT).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(0, dp(1), 0, 0) })
+        row.addView(txt)
+        // the switch itself
+        val track = FrameLayout(this).apply {
+            background = Ui.chip(this@MainActivity, if (off) Color.parseColor("#40FFFFFF") else Ui.ACCENT, 14f)
+            layoutParams = LinearLayout.LayoutParams(dp(46), dp(28))
+        }
+        track.addView(View(this).apply { background = Ui.chip(this@MainActivity, Color.WHITE, 11f) },
+            FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER_VERTICAL or (if (off) Gravity.START else Gravity.END)).apply { setMargins(dp(3), 0, dp(3), 0) })
+        row.addView(track)
+        Ui.squish(row)
+        return row
     }
 
     // ============================================================ settings (own page, grouped)
@@ -2338,6 +2428,7 @@ class MainActivity : Activity() {
         closeSheet()
         toast(if (on) "Protection paused on $h · reloading" else "Protection back on for $h")
         restartSession(t)
+        refreshBar()
     }
 
     private fun protectionCard(t: Tab?): View {
@@ -2352,7 +2443,7 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(6), dp(8), dp(6), dp(4)) }
             if (n > 0) { isClickable = true; setOnClickListener { toast(t!!.blocked.sorted().take(12).joinToString(", ") + if (n > 12) "…" else "") } }
         }
-        card.addView(Ui.text(this, "🛡", 22f))
+        card.addView(Ui.text(this, if (paused(t)) "⛉" else "🛡", 22f))
         val txt = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, 0, 0) }
         txt.addView(Ui.text(this, when {
             !page -> "Protected"
@@ -2381,7 +2472,7 @@ class MainActivity : Activity() {
     private fun showSettings(animate: Boolean = true, query: String = "") {
         showSheet("Settings", animate = animate) { list ->
             val box = android.widget.EditText(this).apply {
-                hint = "🔍  Search settings"; setText(query); isSingleLine = true; textSize = 15f
+                hint = "Search settings"; setText(query); isSingleLine = true; textSize = 15f
                 setTextColor(Ui.TEXT); setHintTextColor(Ui.SOFT); typeface = Ui.typeface(false)
                 background = Ui.chip(this@MainActivity, radiusDp = 23f); setPadding(dp(18), dp(12), dp(18), dp(12))
                 layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(6), 0, dp(6), dp(4)) }
@@ -2766,7 +2857,7 @@ class MainActivity : Activity() {
             }
             list.addView(row)
         }
-        list.addView(chips(listOf("save" to "💾 Save as my theme", "reset" to "↺ Start over"), "") {
+        list.addView(chips(listOf("save" to "💾 Save as my theme", "reset" to "⟳ Start over"), "") {
             if (it == "save") { val c = current(); val t = Theme.fromRoles(c.id, c.name, c.bg, c.glassA, c.accent, c.label); saveCustom(t); stTheme = t; toast("Saved to Mine"); showStudio(false) }
             else { stTheme = Ui.theme; showStudio(false) }
         })
@@ -2839,7 +2930,7 @@ class MainActivity : Activity() {
         section(list, "MENU · WHAT ⋯ OPENS")
         list.addView(chips(listOf("sheet" to "Full panel", "arc" to "Thumb arc", "pop" to "Corner pop-over"), prefs.menuStyle) {
             prefs.menuStyle = it
-            toast(when (it) { "arc" -> "⋯ now opens the thumb arc"; "pop" -> "⋯ now opens the corner pop-over"; else -> "⋯ opens the full panel" })
+            toast(when (it) { "arc" -> "Menu now opens the thumb arc"; "pop" -> "Menu now opens the corner pop-over"; else -> "Menu opens the full panel" })
             showStudio(false)
         })
         list.addView(Ui.text(this, "Takes effect right away. Every style has a way into all settings.", 12f, color = Ui.SOFT).apply { setPadding(dp(14), 0, dp(14), dp(4)) })
@@ -3915,7 +4006,7 @@ class MainActivity : Activity() {
 
     private fun share(s: String) = startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, s), "Share"))
 
-    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+    private fun toast(s: String) = Toast.makeText(this, Icons.plain(s), Toast.LENGTH_SHORT).show()
 
     private fun ago(t: Long): String {
         val m = (System.currentTimeMillis() - t) / 60_000

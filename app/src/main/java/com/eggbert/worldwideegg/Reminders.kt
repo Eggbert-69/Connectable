@@ -77,7 +77,7 @@ object Reminders {
             Intent(c, ReminderReceiver::class.java).setAction(ACT_SNOOZE).putExtra("u", r.url).putExtra("t", r.title).putExtra("nid", r.id), flags)
         val n = Notification.Builder(c, CHANNEL)
             .setSmallIcon(R.drawable.ic_mono)
-            .setContentTitle("⏰ " + r.title.ifBlank { host(r.url) })
+            .setContentTitle(r.title.ifBlank { host(r.url) })
             .setContentText("Tap to open · " + host(r.url))
             .setContentIntent(open).setAutoCancel(true)
             .setCategory(Notification.CATEGORY_REMINDER)
