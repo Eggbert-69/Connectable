@@ -188,14 +188,44 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        checkForUpdateQuietly()
         if (!started) return
         if (!privacyMode) autoPark()
         refreshTabPill()
         if (glanceShown) refreshGlance(fetch = false)
+    }
+
+    /** Every time the app opens: look for a new build and, if there is one, show the Update pill by ⋯. */
+    private fun checkForUpdateQuietly() {
         Thread {
-            val r = try { Updater.check(this) } catch (_: Throwable) { null }
-            main.post { menuBtn.setTextColor(if (r != null) Ui.LABEL else Ui.TEXT); menuBtn.text = if (r != null) "⋯•" else "⋯" }
+            // a couple of minutes between checks so flipping in and out of the app doesn't hammer GitHub
+            val r = try { Updater.check(this, 2 * 60_000L) } catch (_: Throwable) { null }
+            main.post { showUpdatePill(r) }
         }.start()
+    }
+
+    private fun showUpdatePill(r: Updater.Release?) {
+        if (!::updateBtn.isInitialized) return
+        val was = updateBtn.visibility == View.VISIBLE
+        updateBtn.tag = r
+        if (r != null && !was) {
+            TransitionManager.beginDelayedTransition(barFull, ChangeBounds().apply { duration = 260; interpolator = Ui.softBounce })
+            updateBtn.visibility = View.VISIBLE
+            updateBtn.scaleX = 0.6f; updateBtn.scaleY = 0.6f
+            updateBtn.animate().scaleX(1f).scaleY(1f).setDuration(320).setInterpolator(Ui.softBounce).start()
+        } else if (r == null && was) {
+            updateBtn.visibility = View.GONE
+        }
+        barMiniDot(r != null)
+    }
+
+    private fun barMiniDot(on: Boolean) {
+        if (!::barMini.isInitialized) return
+        barMini.foreground = if (on) android.graphics.drawable.GradientDrawable().apply {
+            shape = android.graphics.drawable.GradientDrawable.OVAL; setColor(Ui.ACCENT); setStroke(dp(2), Color.WHITE)
+        }.let { dot -> android.graphics.drawable.LayerDrawable(arrayOf(dot)).apply {
+            setLayerSize(0, dp(12), dp(12)); setLayerGravity(0, Gravity.TOP or Gravity.END)
+        } } else null
     }
 
     override fun onPause() {
@@ -448,13 +478,22 @@ class MainActivity : Activity() {
             setOnLongClickListener { showSheet("Protection") { it.addView(protectionCard(active)) }; true }
             Ui.squish(this)
         }
+        updateBtn = Ui.text(this, "⬆ Update", 13f, bold = true, color = Color.BLACK).apply {
+            gravity = Gravity.CENTER; visibility = View.GONE
+            background = Ui.chip(this@MainActivity, Ui.ACCENT, 15f)
+            setPadding(dp(12), 0, dp(12), 0)
+            contentDescription = "Update available. Tap to install."
+            layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, dp(32)).apply { marginEnd = dp(2) }
+            setOnClickListener { (tag as? Updater.Release)?.let { installUpdate(it) } ?: checkUpdateNow() }
+            Ui.squish(this)
+        }
         menuBtn = Ui.text(this, "⋯", 22f, bold = true).apply {
             gravity = Gravity.CENTER; layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
             setOnClickListener { showMenu() }
             setOnLongClickListener { holdArc() }
             Ui.squish(this)
         }
-        barFull.addView(engineChip); barFull.addView(urlField); barFull.addView(shieldBtn); barFull.addView(starBtn); barFull.addView(menuBtn)
+        barFull.addView(engineChip); barFull.addView(urlField); barFull.addView(shieldBtn); barFull.addView(starBtn); barFull.addView(updateBtn); barFull.addView(menuBtn)
         barHolder.addView(barFull, FrameLayout.LayoutParams(MATCH_PARENT, dp(54)))
 
         findBar = LinearLayout(this).apply {
@@ -2019,6 +2058,7 @@ class MainActivity : Activity() {
     // ============================================================ swipe down to refresh
 
     private lateinit var pullDot: TextView
+    private lateinit var updateBtn: TextView
     private lateinit var switchCover: android.widget.ImageView
     private var pullArmed = false
 
@@ -3967,7 +4007,7 @@ class MainActivity : Activity() {
                 if (r == null) toast(when {
                     Updater.lastError.isNotBlank() -> "Couldn't check: ${Updater.lastError}"
                     else -> "Up to date · you're on build ${Updater.installedBuild(this)}" + (if (Updater.lastSeenBuild > 0) ", newest is ${Updater.lastSeenBuild}" else "")
-                }) else { menuBtn.text = "⋯•"; menuBtn.setTextColor(Ui.LABEL); showFullMenu(false) }
+                }) else { showUpdatePill(r); showFullMenu(false) }
             }
         }.start()
     }
