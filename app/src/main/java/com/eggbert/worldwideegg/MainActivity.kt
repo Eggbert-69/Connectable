@@ -166,6 +166,7 @@ class MainActivity : Activity() {
         buildUi()
         restoreTabs()
         main.postDelayed({ warmThumbs() }, 1500)
+        val appCtx = applicationContext; Io.run { Prompts.clearUploads(appCtx) }   // copies of files sent in an earlier session
         if (!handleIntent(intent)) {
             if (tabs.isEmpty()) newTab("", select = true) else select(active ?: tabs.first())
         }
@@ -242,7 +243,8 @@ class MainActivity : Activity() {
     override fun onStop() {
         super.onStop()
         // leaving the app locks Privacy mode again
-        if (started && privacyMode) exitPrivacy(locked = true)
+        // (not while the file picker is open for a page: the upload would be cancelled under you)
+        if (started && privacyMode && !prompts.choosingFile) exitPrivacy(locked = true)
     }
 
     override fun onDestroy() {
@@ -1017,7 +1019,8 @@ class MainActivity : Activity() {
         gecko.releaseSession()
         (normalTabs + privacyTabs).forEach { t -> t.session?.close(); t.session = null; t.thumb = null }
         normalTabs.clear(); privacyTabs.clear(); privacyFile.delete()
-        Io.run { privacyFile.delete(); thumbDir.listFiles()?.forEach { it.delete() } }   // and again after any save still queued
+        val appCtx = applicationContext
+        Io.run { privacyFile.delete(); thumbDir.listFiles()?.forEach { it.delete() }; Prompts.clearUploads(appCtx) }   // and again after any save still queued
         if (privacyMode) { privacyMode = false; window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE) }
         tabs = normalTabs; active = null; normalActive = null; privacyActive = null
         history.items.clear(); history.save()
@@ -1142,6 +1145,7 @@ class MainActivity : Activity() {
         privacyTabs.forEach { t -> t.session?.close(); t.session = null; t.thumb = null }
         privacyTabs.clear(); privacyActive = null
         privacyMode = false
+        Prompts.clearUploads(this)   // don't leave copies of files sent from Privacy mode lying around
         window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
         homeBgA.setImageDrawable(null)
         if (homeWrap.visibility == View.VISIBLE) nextBackground(false) else applyHomeBackground()

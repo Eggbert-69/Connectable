@@ -156,7 +156,12 @@ class Prompts(private val a: MainActivity) : PromptDelegate, PermissionDelegate 
         val r = GeckoResult<PromptResponse>()
         pendingFile?.let { (p, res) -> res.complete(p.dismiss()) }
         pendingFile = prompt to r
-        val types = prompt.mimeTypes?.filter { it.contains('/') }?.toTypedArray() ?: emptyArray()
+        // sites list types as "image/*" or as extensions like ".pdf"; turn extensions into types the picker understands
+        val mime = android.webkit.MimeTypeMap.getSingleton()
+        val types = (prompt.mimeTypes ?: emptyArray()).mapNotNull { t ->
+            val x = t.trim().lowercase()
+            if (x.contains('/')) x else mime.getMimeTypeFromExtension(x.removePrefix("."))
+        }.distinct().toTypedArray()
         val i = Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE)
             .setType(if (types.size == 1) types[0] else "*/*")
             .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, prompt.type == PromptDelegate.FilePrompt.Type.MULTIPLE)
@@ -166,17 +171,53 @@ class Prompts(private val a: MainActivity) : PromptDelegate, PermissionDelegate 
         return r
     }
 
+    /** True while the system file picker is open for a page, so leaving the app doesn't lock Privacy mode under it. */
+    val choosingFile get() = pendingFile != null
+
     fun onFileResult(data: Intent?) {
         val (prompt, r) = pendingFile ?: return
         pendingFile = null
         val uris = ArrayList<Uri>()
         data?.clipData?.let { cd -> for (k in 0 until cd.itemCount) uris += cd.getItemAt(k).uri }
         data?.data?.let { if (uris.isEmpty()) uris += it }
-        r.complete(when {
-            uris.isEmpty() -> prompt.dismiss()
-            uris.size == 1 -> prompt.confirm(a, uris[0])
-            else -> prompt.confirm(a, uris.toTypedArray())
-        })
+        if (uris.isEmpty()) { r.complete(prompt.dismiss()); return }
+        // The picker hands back content:// links. The engine can only upload real files, so copy each pick
+        // into the app's cache first (what Firefox does too), keeping its name so the site sees the right one.
+        Thread {
+            val files = uris.mapNotNull { copyForUpload(it) }
+            a.runOnUiThread {
+                r.complete(when {
+                    files.isEmpty() -> { android.widget.Toast.makeText(a, "Couldn't read that file", android.widget.Toast.LENGTH_SHORT).show(); prompt.dismiss() }
+                    files.size == 1 -> prompt.confirm(a, Uri.fromFile(files[0]))
+                    else -> prompt.confirm(a, files.map { Uri.fromFile(it) }.toTypedArray())
+                })
+            }
+        }.start()
+    }
+
+    private fun copyForUpload(uri: Uri): java.io.File? = try {
+        if (uri.scheme == "file") java.io.File(uri.path!!) else {
+            val cr = a.contentResolver
+            var name = cr.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            } ?: "upload"
+            name = name.replace(Regex("""[/\\\u0000]"""), "_").take(120).ifBlank { "upload" }
+            if (!name.contains('.')) {
+                android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(cr.getType(uri))?.let { name += ".$it" }
+            }
+            // its own folder per pick, so two files with the same name don't overwrite each other
+            val dir = java.io.File(uploadDir(a), System.nanoTime().toString()).apply { mkdirs() }
+            val out = java.io.File(dir, name)
+            cr.openInputStream(uri)!!.use { input -> out.outputStream().use { input.copyTo(it, 256 * 1024) } }
+            out
+        }
+    } catch (_: Exception) { null }
+
+    companion object {
+        fun uploadDir(c: android.content.Context) = java.io.File(c.cacheDir, "uploads")
+        /** Clears copies from earlier uploads (call when nothing is waiting to be sent). */
+        fun clearUploads(c: android.content.Context) { try { uploadDir(c).deleteRecursively() } catch (_: Exception) { } }
+        val ANDROID_PERMS = arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
     }
 
     // ---------- permissions ----------
@@ -235,7 +276,5 @@ class Prompts(private val a: MainActivity) : PromptDelegate, PermissionDelegate 
             .create().glass().show()
     }
 
-    companion object {
-        val ANDROID_PERMS = arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
-    }
+
 }
