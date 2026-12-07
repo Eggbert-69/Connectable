@@ -1738,7 +1738,7 @@ class MainActivity : Activity() {
                     gravity = Gravity.CENTER
                     background = android.graphics.drawable.GradientDrawable().apply { shape = android.graphics.drawable.GradientDrawable.OVAL; setColor(Color.parseColor("#B3000000")) }
                     // switches off like an old TV, then the others slide over to fill the gap
-                    setOnClickListener { CloseFx.run(card) { closeTab(t); rebuildGrid() } }
+                    setOnClickListener { CloseFx.run(card) { closeTab(t); afterGridClose() } }
                 }, FrameLayout.LayoutParams(dp(30), dp(30), Gravity.TOP or Gravity.END).apply { setMargins(0, dp(8), dp(8), 0) })
                 card.addView(frame, LinearLayout.LayoutParams(MATCH_PARENT, thumbH))
                 val label = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(4), dp(7), dp(4), 0) }
@@ -1751,7 +1751,7 @@ class MainActivity : Activity() {
                 card.setOnTouchListener(Swipe(card) {
                     if (t in tabs) {
                         val park = !t.private && t.url.isNotBlank()
-                        closeTab(t, park = park); toast(if (park) "Parked" else "Closed"); rebuildGrid()
+                        closeTab(t, park = park); toast(if (park) "Moved to Later" else "Closed"); afterGridClose()
                     }
                 })
                 cardViews[t.id] = frame
@@ -1879,6 +1879,14 @@ class MainActivity : Activity() {
                 return true
             }
         })
+    }
+
+    /** After closing a tab in the tab grid: if no pages are left, go straight home instead of showing one empty "New tab" card. */
+    private fun afterGridClose() {
+        if (tabs.any { it.url.isNotBlank() }) { rebuildGrid(); return }
+        closeGrid(null)
+        val home = active ?: tabs.firstOrNull()
+        if (home != null) select(home) else newTab("", select = true)
     }
 
     /** Leaves the tab view, zooming into [t] (or just fading when null). */
