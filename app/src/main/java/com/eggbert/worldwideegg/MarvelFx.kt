@@ -96,7 +96,7 @@ class MarvelWall(private val d: Float) {
     private val paths = ArrayList<Path>()
     private var nums = FloatArray(0)          // particle / point data, layout depends on the theme
     private var nums2 = FloatArray(0)
-    private var shaders = ArrayList<Shader>()
+    private val shaders = ArrayList<Shader>()
 
     fun draw(cv: Canvas, kind: String, t: Float, w: Int, h: Int) {
         val key = "$kind:$w:$h"
