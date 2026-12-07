@@ -27,14 +27,14 @@ jobs:
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           RAW_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          RAW_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          RAW_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || secrets.KEYSTORE_PASSWORD }}
         run: |
           if [ -z "$KEYSTORE_BASE64" ]; then
             echo "::error::Missing KEYSTORE_BASE64 secret (Settings > Secrets and variables > Actions)."
             exit 1
           fi
-          if [ -z "$RAW_STORE_PASSWORD" ] || [ -z "$RAW_KEY_PASSWORD" ]; then
-            echo "::error::KEYSTORE_PASSWORD and/or KEY_PASSWORD secret is missing or empty (names must match exactly, under Repository secrets)."
+          if [ -z "$RAW_STORE_PASSWORD" ]; then
+            echo "::error::KEYSTORE_PASSWORD secret is missing or empty (name must match exactly, under Repository secrets)."
             exit 1
           fi
           echo "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/release.jks"
@@ -53,7 +53,7 @@ jobs:
       - name: Build release APK
         env:
           SIGNING_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          SIGNING_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || secrets.KEYSTORE_PASSWORD }}
         run: |
           export SIGNING_STORE_PASSWORD=$(printf '%s' "$SIGNING_STORE_PASSWORD" | tr -d '[:space:]')
           export SIGNING_KEY_PASSWORD=$(printf '%s' "$SIGNING_KEY_PASSWORD" | tr -d '[:space:]')
@@ -63,7 +63,7 @@ jobs:
       - name: Add key rotation proof
         env:
           SIGNING_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          SIGNING_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || secrets.KEYSTORE_PASSWORD }}
         run: |
           set -e
           export SIGNING_STORE_PASSWORD=$(printf '%s' "$SIGNING_STORE_PASSWORD" | tr -d '[:space:]')
