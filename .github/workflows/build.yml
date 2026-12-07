@@ -37,11 +37,11 @@ jobs:
             echo "::error::KEYSTORE_PASSWORD secret is missing or empty (name must match exactly, under Repository secrets)."
             exit 1
           fi
-          echo "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/release.jks"
+          echo "$KEYSTORE_BASE64" | LC_ALL=C tr -cd 'A-Za-z0-9+/=' | base64 -d > "$RUNNER_TEMP/release.jks"
           echo "SIGNING_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
-          # Pasted secrets can pick up stray spaces/line breaks; trim, then show lengths only (expected 32)
-          STORE_PW=$(printf '%s' "$RAW_STORE_PASSWORD" | tr -d '[:space:]')
-          KEY_PW=$(printf '%s' "$RAW_KEY_PASSWORD" | tr -d '[:space:]')
+          # Pasted secrets can pick up stray or invisible characters; the passwords are letters and digits only, so keep just those. Show lengths only (expected 32)
+          STORE_PW=$(printf '%s' "$RAW_STORE_PASSWORD" | LC_ALL=C tr -cd 'A-Za-z0-9')
+          KEY_PW=$(printf '%s' "$RAW_KEY_PASSWORD" | LC_ALL=C tr -cd 'A-Za-z0-9')
           echo "::add-mask::$STORE_PW"; echo "::add-mask::$KEY_PW"
           echo "KEYSTORE_PASSWORD length ${#STORE_PW} (raw ${#RAW_STORE_PASSWORD}), KEY_PASSWORD length ${#KEY_PW} (raw ${#RAW_KEY_PASSWORD})"
           if STORE_PW="$STORE_PW" keytool -list -keystore "$RUNNER_TEMP/release.jks" -storetype PKCS12 -storepass:env STORE_PW > /dev/null 2>&1; then
@@ -55,8 +55,8 @@ jobs:
           SIGNING_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           SIGNING_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || secrets.KEYSTORE_PASSWORD }}
         run: |
-          export SIGNING_STORE_PASSWORD=$(printf '%s' "$SIGNING_STORE_PASSWORD" | tr -d '[:space:]')
-          export SIGNING_KEY_PASSWORD=$(printf '%s' "$SIGNING_KEY_PASSWORD" | tr -d '[:space:]')
+          export SIGNING_STORE_PASSWORD=$(printf '%s' "$SIGNING_STORE_PASSWORD" | LC_ALL=C tr -cd 'A-Za-z0-9')
+          export SIGNING_KEY_PASSWORD=$(printf '%s' "$SIGNING_KEY_PASSWORD" | LC_ALL=C tr -cd 'A-Za-z0-9')
           gradle :app:assembleRelease
       # Re-sign with the key rotation proof so phones with the old-key build accept this update.
       # .github/signing/lineage.bin links the old key to the new one; the old key can't roll back.
@@ -66,8 +66,8 @@ jobs:
           SIGNING_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || secrets.KEYSTORE_PASSWORD }}
         run: |
           set -e
-          export SIGNING_STORE_PASSWORD=$(printf '%s' "$SIGNING_STORE_PASSWORD" | tr -d '[:space:]')
-          export SIGNING_KEY_PASSWORD=$(printf '%s' "$SIGNING_KEY_PASSWORD" | tr -d '[:space:]')
+          export SIGNING_STORE_PASSWORD=$(printf '%s' "$SIGNING_STORE_PASSWORD" | LC_ALL=C tr -cd 'A-Za-z0-9')
+          export SIGNING_KEY_PASSWORD=$(printf '%s' "$SIGNING_KEY_PASSWORD" | LC_ALL=C tr -cd 'A-Za-z0-9')
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           "$BT"/apksigner sign \
             --ks "$SIGNING_KEYSTORE_PATH" --ks-type PKCS12 --ks-key-alias connectable \
