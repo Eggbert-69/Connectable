@@ -165,6 +165,7 @@ class MainActivity : Activity() {
 
         buildUi()
         restoreTabs()
+        main.postDelayed({ warmThumbs() }, 1500)
         if (!handleIntent(intent)) {
             if (tabs.isEmpty()) newTab("", select = true) else select(active ?: tabs.first())
         }
@@ -1016,6 +1017,7 @@ class MainActivity : Activity() {
         gecko.releaseSession()
         (normalTabs + privacyTabs).forEach { t -> t.session?.close(); t.session = null; t.thumb = null }
         normalTabs.clear(); privacyTabs.clear(); privacyFile.delete()
+        Io.run { privacyFile.delete(); thumbDir.listFiles()?.forEach { it.delete() } }   // and again after any save still queued
         if (privacyMode) { privacyMode = false; window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE) }
         tabs = normalTabs; active = null; normalActive = null; privacyActive = null
         history.items.clear(); history.save()
@@ -1046,16 +1048,23 @@ class MainActivity : Activity() {
     private val saveRunnable = Runnable { saveTabs() }
     private fun saveTabsSoon() { main.removeCallbacks(saveRunnable); main.postDelayed(saveRunnable, 1200) }
 
+    /** What gets saved per tab, copied on the main thread (cheap) so the JSON can be built off it. */
+    private class TabSnap(val u: String, val t: String, val ts: Long, val d: Boolean, val s: String?, val a: Boolean)
+
+    private fun snap(list: List<Tab>, act: Tab?) = list.map { TabSnap(it.url, it.title, it.lastUsed, it.desktop, it.stateJson, it === act) }
+
+    private fun tabsJson(list: List<TabSnap>): String {
+        val a = JSONArray()
+        list.forEach { x -> a.put(JSONObject().put("u", x.u).put("t", x.t).put("ts", x.ts).put("d", x.d).put("s", x.s ?: JSONObject.NULL).put("a", x.a)) }
+        return a.toString()
+    }
+
+    // Gecko reports a new session state as you scroll, so this runs often: only the snapshot happens here,
+    // the (large) JSON is built and written on the background thread, keeping scrolling smooth.
     private fun saveTabs() {
-        try {
-            val a = JSONArray()
-            val act = if (privacyMode) normalActive else active
-            normalTabs.filter { !it.private }.forEach { t ->
-                a.put(JSONObject().put("u", t.url).put("t", t.title).put("ts", t.lastUsed).put("d", t.desktop)
-                    .put("s", t.stateJson ?: JSONObject.NULL).put("a", t === act))
-            }
-            Io.write(tabsFile, a.toString())
-        } catch (_: Exception) { }
+        val list = snap(normalTabs.filter { !it.private }, if (privacyMode) normalActive else active)
+        val f = tabsFile
+        Io.run { Io.writeNow(f, tabsJson(list)) }
         if (privacyMode) savePrivacyTabs()
     }
 
@@ -1063,20 +1072,14 @@ class MainActivity : Activity() {
     private val privacyFile get() = File(filesDir, "privacy.bin")
 
     private fun savePrivacyTabs() {
-        try {
-            val a = JSONArray()
-            val act = if (privacyMode) active else privacyActive
-            privacyTabs.forEach { t ->
-                a.put(JSONObject().put("u", t.url).put("t", t.title).put("ts", t.lastUsed).put("d", t.desktop)
-                    .put("s", t.stateJson ?: JSONObject.NULL).put("a", t === act))
-            }
-            val text = a.toString(); val f = privacyFile
-            Io.run { Vault.write(f, text) }
-        } catch (_: Exception) { }
+        val list = snap(privacyTabs.toList(), if (privacyMode) active else privacyActive)
+        val f = privacyFile
+        Io.run { Vault.write(f, tabsJson(list)) }
     }
 
     private fun loadPrivacyTabs() {
         privacyTabs.clear(); privacyActive = null
+        Io.flush()   // let a save from leaving Privacy mode finish first
         val text = if (privacyFile.exists()) Vault.read(privacyFile) else null
         try {
             val a = JSONArray(text ?: return)
@@ -1304,6 +1307,7 @@ class MainActivity : Activity() {
 
         s.scrollDelegate = object : GeckoSession.ScrollDelegate {
             override fun onScrollChanged(session: GeckoSession, scrollX: Int, scrollY: Int) {
+                lastScrollAt = android.os.SystemClock.uptimeMillis()
                 if (t !== active) return
                 val dy = scrollY - t.lastScrollY
                 when {
@@ -1434,7 +1438,7 @@ class MainActivity : Activity() {
         if (animate) {
             scrim.animate().alpha(1f).setDuration(160).start()
             panel.translationY = dp(300).toFloat()
-            panel.animate().translationY(0f).setDuration(380).setInterpolator(Ui.softBounce).start()
+            panel.animate().translationY(0f).setDuration(380).setInterpolator(Ui.softBounce).withLayer().start()
         } else scrim.alpha = 1f
     }
 
@@ -1496,7 +1500,12 @@ class MainActivity : Activity() {
     private fun thumbFile(t: Tab) = File(thumbDir, "t${(t.url.hashCode().toLong() and 0xffffffffL)}.webp")
 
     /** Snapshot of the page on screen, used for the tab cards. */
+    private var lastScrollAt = 0L
+
     private fun capture(done: (() -> Unit)? = null) {
+        if (done == null && android.os.SystemClock.uptimeMillis() - lastScrollAt < 700) {
+            main.postDelayed({ if (grid == null) capture() }, 900); return
+        }
         val t = active
         if (t == null || t.url.isBlank() || gecko.session == null || gecko.session !== t.session || homeWrap.visibility == View.VISIBLE) { done?.invoke(); return }
         var finished = false
@@ -1515,6 +1524,20 @@ class MainActivity : Activity() {
                 main.post { finish() }
             }, { main.post { finish() } })
         } catch (_: Throwable) { finish() }
+    }
+
+    /** Reads tab thumbnails in the background, so the tab switcher doesn't pause to load them from disk first. */
+    private fun warmThumbs() {
+        val want = tabs.filter { it.thumb == null && it.url.isNotBlank() && !it.private }
+            .sortedByDescending { it.lastUsed }.take(30).map { it to thumbFile(it) }
+        if (want.isEmpty()) return
+        Io.run {
+            for ((t, f) in want) {
+                if (!f.exists()) continue
+                val b = try { android.graphics.BitmapFactory.decodeFile(f.path)?.also { it.prepareToDraw() } } catch (_: Throwable) { null } ?: continue
+                main.post { if (t.thumb == null) t.thumb = b }
+            }
+        }
     }
 
     private fun thumbOf(t: Tab): android.graphics.Bitmap? {
@@ -1666,6 +1689,9 @@ class MainActivity : Activity() {
         val rloc = IntArray(2); root.getLocationInWindow(rloc)
         val cx = (loc[0] - rloc[0]).toFloat(); val cy = (loc[1] - rloc[1]).toFloat()
         val sx = card.width / rootW
+        // visible height of the flying snapshot; animated with a clip, so no layout pass runs per frame
+        var clipH = fullH
+        val clip = android.graphics.Rect()
         val fly = android.widget.ImageView(this).apply {
             scaleType = android.widget.ImageView.ScaleType.MATRIX
             setImageBitmap(bmp)
@@ -1673,7 +1699,7 @@ class MainActivity : Activity() {
             pivotX = 0f; pivotY = 0f
             clipToOutline = true
             outlineProvider = object : android.view.ViewOutlineProvider() {
-                override fun getOutline(v: View, o: android.graphics.Outline) { o.setRoundRect(0, 0, v.width, v.height, dp(16) / sx) }
+                override fun getOutline(v: View, o: android.graphics.Outline) { o.setRoundRect(0, 0, v.width, clipH.toInt(), dp(16) / sx) }
             }
             elevation = dp(20).toFloat()
         }
@@ -1684,8 +1710,10 @@ class MainActivity : Activity() {
             fly.scaleX = s; fly.scaleY = s
             fly.translationX = cx * t
             fly.translationY = statusInset + (cy - statusInset) * t
-            fly.layoutParams.height = (fullH + (cardHInFull - fullH) * t).toInt()
-            fly.requestLayout()
+            clipH = fullH + (cardHInFull - fullH) * t
+            clip.set(0, 0, rootW.toInt(), clipH.toInt())
+            fly.clipBounds = clip
+            fly.invalidateOutline()
         }
         setState(if (out) 0f else 1f)
         card.alpha = 0f
@@ -1861,7 +1889,7 @@ class MainActivity : Activity() {
 
         root.addView(page, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         sheet = page
-        page.animate().alpha(1f).setDuration(180).start()
+        page.animate().alpha(1f).setDuration(180).withLayer().start()
 
         Thread {
             val art = try { if (saved != null) Reader.readSaved(saved) else Reader.load(url) } catch (_: Throwable) { null }
@@ -2000,7 +2028,7 @@ class MainActivity : Activity() {
         lp.bottomMargin = bottomInset + dp(68); lp.leftMargin = dp(10)
         if (want && loadBuddy.visibility != View.VISIBLE) {
             loadBuddy.visibility = View.VISIBLE; loadBuddy.translationX = -dp(60).toFloat()
-            loadBuddy.animate().alpha(1f).translationX(0f).setDuration(320).setInterpolator(Ui.softBounce).start()
+            loadBuddy.animate().alpha(1f).translationX(0f).setStartDelay(0).setDuration(320).setInterpolator(Ui.softBounce).start()
         } else if (!want && loadBuddy.visibility == View.VISIBLE && loadBuddy.alpha > 0.5f) {
             loadBuddy.animate().alpha(0f).translationX(-dp(60).toFloat()).setStartDelay(250).setDuration(260)
                 .withEndAction { loadBuddy.visibility = View.GONE }.start()
@@ -2283,7 +2311,7 @@ class MainActivity : Activity() {
             panel.alpha = 0f; panel.scaleX = 0.85f; panel.scaleY = 0.85f
             panel.post {
                 panel.pivotX = panel.width.toFloat(); panel.pivotY = panel.height.toFloat()
-                panel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(260).setInterpolator(Ui.softBounce).start()
+                panel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(260).setInterpolator(Ui.softBounce).withLayer().start()
             }
         }
     }
@@ -3314,7 +3342,7 @@ class MainActivity : Activity() {
             refreshHome()
             if (homeWrap.visibility != View.VISIBLE) {
                 homeWrap.visibility = View.VISIBLE; homeWrap.alpha = 0f
-                homeWrap.animate().alpha(1f).setDuration(200).start()
+                homeWrap.animate().alpha(1f).setDuration(200).withLayer().start()
                 nextBackground(animate = false)
             } else scheduleBg()
         } else {
@@ -3387,7 +3415,7 @@ class MainActivity : Activity() {
         Thread {
             val bmp = try {
                 val o = android.graphics.BitmapFactory.Options().apply { inPreferredConfig = android.graphics.Bitmap.Config.RGB_565 }
-                android.graphics.BitmapFactory.decodeFile(file.path, o)
+                android.graphics.BitmapFactory.decodeFile(file.path, o)?.also { it.prepareToDraw() }
             } catch (_: Throwable) { null }
             main.post {
                 if (bmp == null) return@post
@@ -3679,11 +3707,11 @@ class MainActivity : Activity() {
         if (on) {
             refreshGlance(fetch = true)
             g.visibility = View.VISIBLE; g.translationX = w
-            g.animate().translationX(0f).setDuration(320).setInterpolator(Ui.softBounce).start()
-            home.animate().translationX(-w * 0.25f).alpha(0f).setDuration(260).start()
+            g.animate().translationX(0f).setDuration(320).setInterpolator(Ui.softBounce).withLayer().start()
+            home.animate().translationX(-w * 0.25f).alpha(0f).setDuration(260).withLayer().start()
         } else {
-            g.animate().translationX(w).setDuration(240).withEndAction { g.visibility = View.GONE }.start()
-            home.animate().translationX(0f).alpha(1f).setDuration(280).start()
+            g.animate().translationX(w).setDuration(240).withLayer().withEndAction { g.visibility = View.GONE }.start()
+            home.animate().translationX(0f).alpha(1f).setDuration(280).withLayer().start()
         }
     }
 

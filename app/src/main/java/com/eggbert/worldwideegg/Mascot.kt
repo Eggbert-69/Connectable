@@ -26,7 +26,12 @@ class Mascot(c: Context, private val mood: String = "wave") : View(c) {
 
     init { contentDescription = "Connectable's cable buddy" }
 
-    override fun onAttachedToWindow() { super.onAttachedToWindow(); anim.start() }
+    // Only tick while actually on screen. A hidden buddy (e.g. the page-load walker between loads) used to keep
+    // the app redrawing every frame, which steals frame time from scrolling and other animations.
+    override fun onVisibilityAggregated(isVisible: Boolean) {
+        super.onVisibilityAggregated(isVisible)
+        if (isVisible && isAttachedToWindow) { if (!anim.isStarted) anim.start() else anim.resume() } else anim.pause()
+    }
     override fun onDetachedFromWindow() { anim.cancel(); super.onDetachedFromWindow() }
 
     override fun onDraw(cv: Canvas) {

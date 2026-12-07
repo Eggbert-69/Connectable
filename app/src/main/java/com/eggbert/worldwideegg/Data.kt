@@ -13,6 +13,8 @@ object Io {
     fun run(block: () -> Unit) = ex.execute { try { block() } catch (_: Throwable) { } }
     /** Writes [text] to a temp file, then swaps it in, so a crash mid-write can't wipe the old copy. */
     fun write(f: File, text: String) = run { writeNow(f, text) }
+    /** Waits (briefly) for queued writes to finish, before reading a file they may be writing. */
+    fun flush() { try { ex.submit(Runnable { }).get(2, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Exception) { } }
     fun writeNow(f: File, text: String) {
         val tmp = File(f.path + ".tmp"); tmp.writeText(text)
         if (!tmp.renameTo(f)) { f.delete(); tmp.renameTo(f) }
@@ -44,8 +46,9 @@ class PageList(context: Context, name: String, private val max: Int) {
 
     fun save() {
         while (items.size > max) items.removeAt(items.size - 1)
-        val a = JSONArray(); items.forEach { a.put(it.json()) }
-        Io.write(file, a.toString())
+        val copy = items.toList()   // pages don't change, so a shallow copy is a safe snapshot
+        val f = file
+        Io.run { val a = JSONArray(); copy.forEach { a.put(it.json()) }; Io.writeNow(f, a.toString()) }
     }
 
     /** Puts the page first, replacing any older copy of the same URL. */
