@@ -1052,13 +1052,13 @@ class MainActivity : Activity() {
     private fun saveTabsSoon() { main.removeCallbacks(saveRunnable); main.postDelayed(saveRunnable, 1200) }
 
     /** What gets saved per tab, copied on the main thread (cheap) so the JSON can be built off it. */
-    private class TabSnap(val u: String, val t: String, val ts: Long, val d: Boolean, val s: String?, val a: Boolean)
+    private class TabSnap(val u: String, val t: String, val ts: Long, val d: Boolean, val s: String?, val a: Boolean, val g: String?)
 
-    private fun snap(list: List<Tab>, act: Tab?) = list.map { TabSnap(it.url, it.title, it.lastUsed, it.desktop, it.stateJson, it === act) }
+    private fun snap(list: List<Tab>, act: Tab?) = list.map { TabSnap(it.url, it.title, it.lastUsed, it.desktop, it.stateJson, it === act, it.group) }
 
     private fun tabsJson(list: List<TabSnap>): String {
         val a = JSONArray()
-        list.forEach { x -> a.put(JSONObject().put("u", x.u).put("t", x.t).put("ts", x.ts).put("d", x.d).put("s", x.s ?: JSONObject.NULL).put("a", x.a)) }
+        list.forEach { x -> a.put(JSONObject().put("u", x.u).put("t", x.t).put("ts", x.ts).put("d", x.d).put("s", x.s ?: JSONObject.NULL).put("a", x.a).put("g", x.g ?: JSONObject.NULL)) }
         return a.toString()
     }
 
@@ -1092,6 +1092,7 @@ class MainActivity : Activity() {
                 t.private = true
                 t.desktop = o.optBoolean("d")
                 t.stateJson = if (o.isNull("s")) null else o.optString("s")
+                t.group = if (o.isNull("g")) null else o.optString("g").ifBlank { null }
                 privacyTabs += t
                 if (o.optBoolean("a")) privacyActive = t
             }
@@ -1166,6 +1167,7 @@ class MainActivity : Activity() {
                 val t = Tab(o.optString("u"), o.optString("t"), o.optLong("ts"))
                 t.desktop = o.optBoolean("d")
                 t.stateJson = if (o.isNull("s")) null else o.optString("s")
+                t.group = if (o.isNull("g")) null else o.optString("g").ifBlank { null }
                 tabs += t
                 if (o.optBoolean("a")) active = t
             }
@@ -1222,6 +1224,7 @@ class MainActivity : Activity() {
                 nt.parentId = t.id
                 nt.private = t.private
                 nt.unprotected = t.unprotected   // checkout pop-ups follow the page that opened them
+                nt.group = t.group               // and stay in its group
                 val ns = Gecko.newSession(t.desktop || prefs.desktopSites, t.private, !t.unprotected)
                 attach(nt, ns)
                 nt.session = ns
@@ -1563,28 +1566,37 @@ class MainActivity : Activity() {
     private val gridCards = HashMap<Long, View>()
     private var gridScroll: ScrollView? = null
 
-    private fun openGrid(zoomIn: Boolean = true) {
-        if (grid != null) return
-        gridCards.clear()
-        val rootW = root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
-        val rootH = root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
-        val cols = when { rootW >= dp(840) -> 4; rootW >= dp(560) -> 3; else -> 2 }
-        val gap = dp(14)
-        val cardW = (rootW - gap * (cols + 1)) / cols
-        val pageH = (rootH - statusInset).toFloat()
-        val ratio = (pageH / rootW).coerceIn(1.0f, 1.7f)
-        val thumbH = (cardW * ratio).toInt()
+    /** Which tabs the grid shows: null = all, "g:<name>" = one of your groups, "h:<site>" = one website. */
+    private var gridFilter: String? = null
+    private var gridQuery = ""
+    private var gridRows: LinearLayout? = null
+    private val gridFrames = HashMap<Long, View>()
+    private var gridCardW = 0
+    private var gridThumbH = 0
+    private var gridCols = 2
 
-        val overlay = FrameLayout(this).apply { setBackgroundColor(Ui.theme.bg); alpha = 0f; isClickable = true }
-        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(gap, statusInset + dp(12), gap, navInset + dp(100)) }
-        col.addView(Ui.text(this, (if (privacyMode) "🕶 Privacy mode · " else "") + "${tabs.size} tab${if (tabs.size == 1) "" else "s"}", 20f, bold = true).apply {
-            setPadding(dp(4), 0, 0, dp(4))
-            if (privacyMode) { isClickable = true; setOnClickListener { exitPrivacy(locked = false) } }
-        })
-        col.addView(Ui.text(this, if (privacyMode) "Tap the title to lock · × to close" else "Tap to open · swipe sideways for Later · × to close", 12.5f, color = Ui.SOFT).apply { setPadding(dp(4), 0, 0, dp(12)) })
+    private fun gridShown(): List<Tab> {
+        val f = gridFilter
+        val q = gridQuery.trim().lowercase()
+        return tabs.filter { t ->
+            (f == null || (f.startsWith("g:") && t.group == f.substring(2)) || (f.startsWith("h:") && host(t.url) == f.substring(2))) &&
+                (q.isEmpty() || t.title.lowercase().contains(q) || t.url.lowercase().contains(q))
+        }
+    }
 
-        val cardViews = HashMap<Long, View>()
-        tabs.chunked(cols).forEach { chunk ->
+    /** Builds the cards for the tabs the current chip and search allow. */
+    private fun fillGrid() {
+        val box = gridRows ?: return
+        box.removeAllViews(); gridCards.clear(); gridFrames.clear()
+        val cols = gridCols; val gap = dp(12); val cardW = gridCardW; val thumbH = gridThumbH
+        val shown = gridShown()
+        if (shown.isEmpty()) {
+            box.addView(Ui.text(this, if (gridQuery.isNotBlank()) "No tabs match \"${gridQuery.trim()}\"" else "No tabs here", 14f, color = Ui.SOFT).apply {
+                gravity = Gravity.CENTER; setPadding(0, dp(48), 0, 0)
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            return
+        }
+        shown.chunked(cols).forEach { chunk ->
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             chunk.forEachIndexed { i, t ->
                 val card = LinearLayout(this).apply {
@@ -1637,31 +1649,172 @@ class MainActivity : Activity() {
                 })
                 card.addView(label)
                 card.setOnClickListener { closeGrid(t) }
+                card.setOnLongClickListener { groupMenu(t); true }
                 card.setOnTouchListener(Swipe(card) { closeTab(t, park = true); toast("Parked"); afterGridClose() })
-                cardViews[t.id] = frame
+                gridFrames[t.id] = frame
                 gridCards[t.id] = card
                 row.addView(card)
             }
-            col.addView(row)
+            box.addView(row)
         }
+    }
+
+    /** One pill in the chip row. */
+    private fun gridChip(label: String, key: String?, onLong: (() -> Unit)? = null): View =
+        Ui.text(this, label, 13f, bold = gridFilter == key, color = if (gridFilter == key) Ui.theme.bg else Ui.TEXT).apply {
+            gravity = Gravity.CENTER; setPadding(dp(14), 0, dp(14), 0); minHeight = dp(36)
+            setShadowLayer(0f, 0f, 0f, 0)
+            background = if (gridFilter == key) Ui.chip(this@MainActivity, Ui.ACCENT, 18f) else Ui.chip(this@MainActivity, radiusDp = 18f)
+            setOnClickListener { gridFilter = if (gridFilter == key) null else key; refreshGridChips(); fillGrid() }
+            if (onLong != null) setOnLongClickListener { onLong(); true }
+            Ui.squish(this)
+        }
+
+    private var gridChipRow: LinearLayout? = null
+
+    /** Your groups first, then a chip for every website with 2 or more tabs open (busiest first). */
+    private fun refreshGridChips() {
+        val row = gridChipRow ?: return
+        row.removeAllViews()
+        fun add(v: View) = row.addView(v, LinearLayout.LayoutParams(WRAP_CONTENT, dp(36)).apply { marginEnd = dp(8) })
+        add(gridChip("All ${tabs.size}", null))
+        tabs.mapNotNull { it.group }.groupingBy { it }.eachCount().toSortedMap(String.CASE_INSENSITIVE_ORDER).forEach { (g, n) ->
+            add(gridChip("$g $n", "g:$g") { groupChipMenu(g) })
+        }
+        tabs.filter { it.url.isNotBlank() }.groupingBy { host(it.url) }.eachCount().filter { it.value >= 2 }
+            .entries.sortedByDescending { it.value }.take(8).forEach { (h, n) -> add(gridChip("$h $n", "h:$h")) }
+        // a filter whose tabs are all gone falls back to All
+        val f = gridFilter
+        if (f != null && tabs.none { (f.startsWith("g:") && it.group == f.substring(2)) || (f.startsWith("h:") && host(it.url) == f.substring(2)) }) {
+            gridFilter = null; refreshGridChips()
+        }
+    }
+
+    /** Long-press a tab: put it in one of your groups. */
+    private fun groupMenu(t: Tab) {
+        val groups = tabs.mapNotNull { it.group }.distinct().sortedWith(String.CASE_INSENSITIVE_ORDER)
+        val items = ArrayList<String>(); val acts = ArrayList<() -> Unit>()
+        groups.forEach { g -> items += if (t.group == g) "$g  (current)" else g; acts += { t.group = g; groupsChanged() } }
+        items += "New group…"; acts += { askGroupName(null) { name -> t.group = name; groupsChanged() } }
+        if (t.group != null) { items += "Remove from ${t.group}"; acts += { t.group = null; groupsChanged() } }
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle(t.label)
+            .setItems(items.toTypedArray()) { _, w -> acts[w]() }.show()
+    }
+
+    /** Long-press a group chip: rename it or take it apart (its tabs stay open). */
+    private fun groupChipMenu(g: String) {
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle(g)
+            .setItems(arrayOf("Rename", "Ungroup (tabs stay open)")) { _, w ->
+                if (w == 0) askGroupName(g) { name ->
+                    tabs.forEach { if (it.group == g) it.group = name }
+                    if (gridFilter == "g:$g") gridFilter = "g:$name"
+                    groupsChanged()
+                } else {
+                    tabs.forEach { if (it.group == g) it.group = null }
+                    if (gridFilter == "g:$g") gridFilter = null
+                    groupsChanged()
+                }
+            }.show()
+    }
+
+    private fun askGroupName(current: String?, done: (String) -> Unit) {
+        val field = android.widget.EditText(this).apply {
+            setText(current ?: ""); hint = "Shopping, Work stuff…"; setSingleLine(); selectAll()
+        }
+        val box = FrameLayout(this).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(field) }
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(if (current == null) "New group" else "Rename group").setView(box)
+            .setPositiveButton("Save") { _, _ -> field.text.toString().trim().take(24).takeIf { it.isNotEmpty() }?.let(done) }
+            .setNegativeButton("Cancel", null).show()
+        field.requestFocus()
+    }
+
+    private fun groupsChanged() { saveTabsSoon(); refreshGridChips(); fillGrid() }
+
+    private fun openGrid(zoomIn: Boolean = true) {
+        if (grid != null) return
+        gridCards.clear(); gridFrames.clear()
+        val rootW = root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val rootH = root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        val cols = when { rootW >= dp(840) -> 4; rootW >= dp(560) -> 3; else -> 2 }
+        val gap = dp(12)
+        val side = dp(16)
+        val cardW = (rootW - side * 2 - gap * (cols - 1)) / cols
+        val pageH = (rootH - statusInset).toFloat()
+        val ratio = (pageH / rootW).coerceIn(1.0f, 1.25f)
+        gridCols = cols; gridCardW = cardW; gridThumbH = (cardW * ratio).toInt()
+
+        val overlay = FrameLayout(this).apply { setBackgroundColor(Ui.theme.bg); alpha = 0f; isClickable = true }
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(side, statusInset + dp(14), side, navInset + dp(110)) }
+
+        // header: count + a one-line summary, Done on the right
+        val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val titles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        titles.addView(Ui.text(this, (if (privacyMode) "🕶 Privacy · " else "") + "${tabs.size} tab${if (tabs.size == 1) "" else "s"}", 26f, bold = true).apply {
+            if (privacyMode) { isClickable = true; setOnClickListener { exitPrivacy(locked = false) } }
+        })
+        val dayStart = java.util.Calendar.getInstance().apply { set(java.util.Calendar.HOUR_OF_DAY, 0); set(java.util.Calendar.MINUTE, 0); set(java.util.Calendar.SECOND, 0) }.timeInMillis
+        val today = tabs.count { it.lastUsed >= dayStart }
+        val stale = tabs.count { it.lastUsed < System.currentTimeMillis() - 7 * 86_400_000L }
+        val summary = if (privacyMode) "Tap the title to lock" else
+            listOfNotNull("$today opened today", if (stale > 0) "$stale untouched for a week" else null).joinToString(" · ")
+        titles.addView(Ui.text(this, summary, 13f, color = Ui.SOFT).apply { setPadding(0, dp(3), 0, 0) })
+        head.addView(titles, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        head.addView(Ui.text(this, "Done", 14f, bold = true).apply {
+            gravity = Gravity.CENTER; setPadding(dp(16), 0, dp(16), 0)
+            background = Ui.glass(this@MainActivity, 22f, 0xF4)
+            setOnClickListener { closeGrid(active) }; Ui.squish(this)
+        }, LinearLayout.LayoutParams(WRAP_CONTENT, dp(44)))
+        col.addView(head)
+
+        // chips: All, your groups, then busy websites (scrolls sideways)
+        val chipScroll = android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; clipToPadding = false }
+        val chipRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        chipScroll.addView(chipRow)
+        gridChipRow = chipRow
+        col.addView(chipScroll, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(14); bottomMargin = dp(16) })
+        refreshGridChips()
+
+        val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        col.addView(rows)
+        gridRows = rows
+        fillGrid()
+        val cardViews = gridFrames
+
         val scroll = ScrollView(this).apply { addView(col); isVerticalScrollBarEnabled = false }
         overlay.addView(scroll, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         gridScroll = scroll
 
-        // bottom bar
+        // bottom dock at thumb height: search tabs · Later · New
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            background = Ui.glass(this@MainActivity, 27f, 0xF4); setPadding(dp(6), 0, dp(6), 0); elevation = dp(10).toFloat()
+            background = Ui.glass(this@MainActivity, 30f, 0xF4); setPadding(dp(16), 0, dp(8), 0); elevation = dp(10).toFloat()
         }
-        fun barBtn(label: String, weight: Float, act: () -> Unit) = bar.addView(Ui.text(this, label, 15f, bold = true).apply {
-            gravity = Gravity.CENTER; layoutParams = LinearLayout.LayoutParams(0, MATCH_PARENT, weight)
-            setOnClickListener { act() }; Ui.squish(this)
-        })
-        barBtn("＋ New", 1f) { closeGrid(null); newTab("", select = true) }
-        barBtn("⏸ Later · ${parked.items.size}", 1.4f) { showParked() }
-        barBtn("Done", 1f) { closeGrid(active) }
-        overlay.addView(bar, FrameLayout.LayoutParams(minOf(rootW - dp(24), dp(620)), dp(54), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
-            bottomMargin = navInset + dp(10)
+        bar.addView(Ui.text(this, "⌕", 17f, color = Ui.SOFT))
+        val search = android.widget.EditText(this).apply {
+            hint = "Search ${tabs.size} tab${if (tabs.size == 1) "" else "s"}"; setHintTextColor(Ui.SOFT); setTextColor(Ui.TEXT)
+            textSize = 15f; background = null; setSingleLine(); setPadding(dp(10), 0, dp(6), 0)
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
+            setText(gridQuery); setSelection(gridQuery.length)
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(s: android.text.Editable?) { gridQuery = s?.toString() ?: ""; fillGrid() }
+            })
+        }
+        bar.addView(search, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+        bar.addView(Ui.text(this, "⏸ ${parked.items.size}", 14f, bold = true).apply {
+            gravity = Gravity.CENTER; setPadding(dp(12), 0, dp(12), 0); contentDescription = "Later, ${parked.items.size} tabs"
+            background = Ui.chip(this@MainActivity, radiusDp = 22f)
+            setOnClickListener { showParked() }; Ui.squish(this)
+        }, LinearLayout.LayoutParams(WRAP_CONTENT, dp(44)).apply { marginEnd = dp(8) })
+        bar.addView(Ui.text(this, "＋", 20f, bold = true, color = Ui.theme.bg).apply {
+            gravity = Gravity.CENTER; contentDescription = "New tab"; setShadowLayer(0f, 0f, 0f, 0)
+            background = android.graphics.drawable.GradientDrawable().apply { shape = android.graphics.drawable.GradientDrawable.OVAL; setColor(Ui.ACCENT) }
+            setOnClickListener { closeGrid(null); newTab("", select = true) }; Ui.squish(this)
+        }, LinearLayout.LayoutParams(dp(44), dp(44)))
+        overlay.addView(bar, FrameLayout.LayoutParams(minOf(rootW - dp(32), dp(620)), dp(60), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+            bottomMargin = navInset + dp(12)
         })
 
         root.addView(overlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -1775,17 +1928,10 @@ class MainActivity : Activity() {
     private fun closeGrid(t: Tab?) {
         val g = grid ?: return
         grid = null
+        gridFilter = null; gridQuery = ""; gridRows = null; gridChipRow = null
+        hideKeyboard()
         if (t == null) { g.animate().alpha(0f).setDuration(180).withEndAction { root.removeView(g) }.start(); return }
-        // find that tab's card
-        var card: View? = null
-        val idx = tabs.indexOf(t)
-        val scroll = g.getChildAt(0) as? ScrollView
-        val colView = scroll?.getChildAt(0) as? LinearLayout
-        val cols = (colView?.getChildAt(2) as? LinearLayout)?.childCount?.coerceAtLeast(1) ?: 1
-        if (idx >= 0 && colView != null) {
-            val row = colView.getChildAt(2 + idx / maxOf(cols, 1)) as? LinearLayout
-            card = (row?.getChildAt(idx % maxOf(cols, 1)) as? LinearLayout)?.getChildAt(0)
-        }
+        val card: View? = gridFrames[t.id]
         if (t !== active) select(t)
         zoom(g, card, thumbOf(t), out = false) { root.removeView(g) }
     }

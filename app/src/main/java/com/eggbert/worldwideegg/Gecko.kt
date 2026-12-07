@@ -139,6 +139,8 @@ class Tab(var url: String, var title: String = "", var lastUsed: Long = System.c
     var translated = false
     /** This tab's page runs with tracking protection off (you paused protection on the site). */
     var unprotected = false
+    /** Your own group for this tab (tab page chips), or null. */
+    var group: String? = null
     /** Tracker sites blocked on the current page. */
     val blocked = HashSet<String>()
 
