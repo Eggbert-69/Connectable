@@ -25,6 +25,12 @@ class PullGecko(c: Context) : GeckoView(c) {
     private val slop = ViewConfiguration.get(c).scaledTouchSlop
     private val full get() = 120 * resources.displayMetrics.density
 
+    init {
+        // lets the phone's password manager (Google Password Manager, later Bitwarden) see and fill sign-in boxes
+        importantForAutofill = IMPORTANT_FOR_AUTOFILL_YES
+        setAutofillEnabled(true)
+    }
+
     override fun onTouchEvent(e: MotionEvent): Boolean {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {

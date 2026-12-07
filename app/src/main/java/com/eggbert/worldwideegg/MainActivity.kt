@@ -2926,6 +2926,12 @@ class MainActivity : Activity() {
                     list.addView(settingsRow("🔥", Color.parseColor("#C0602E"), "Fire", "Close every tab and wipe everything at once") { closeSheet(); confirmFire() })
                 }
                 "autofill" -> {
+                    section(list, "PASSWORDS")
+                    val svc = passwordService()
+                    list.addView(settingsRow("🔒", Color.parseColor("#3C7A5A"), if (svc == null) "Passwords: off" else "Passwords: $svc",
+                        if (svc?.contains("Google") == true) "Tap a sign-in box and pick a saved password from the keyboard" else "Tap to use Google Password Manager") {
+                        usePasswordService(svc?.contains("Google") == true)
+                    })
                     section(list, "AUTOFILL · NAME, EMAIL, ADDRESS")
                     list.addView(chips(listOf("on" to "On", "off" to "Off"), if (Autofill.enabled) "on" else "off") {
                         Autofill.enabled = it == "on"; if (it == "off") hideFillStrip(); again()
@@ -3950,6 +3956,27 @@ class MainActivity : Activity() {
             .setNegativeButton("Cancel", null).create()
         d.window?.setBackgroundDrawable(Ui.glass(this, 26f, 0xFA))
         d.show()
+    }
+
+    // ============================================================ passwords (Android autofill)
+
+    /** Which app fills passwords on this phone (Android's autofill service), by name; null if none. */
+    private fun passwordService(): String? = try {
+        val cn = getSystemService(android.view.autofill.AutofillManager::class.java)?.autofillServiceComponentName
+        cn?.let { c ->
+            if (c.packageName == "com.google.android.gms") "Google Password Manager"
+            else packageManager.getApplicationLabel(packageManager.getApplicationInfo(c.packageName, 0)).toString()
+        }
+    } catch (_: Exception) { null }
+
+    /** Asks Android to make Google Password Manager the autofill service, or opens the setting to pick one. */
+    private fun usePasswordService(alreadyGoogle: Boolean) {
+        val tries = buildList {
+            if (!alreadyGoogle) add(Intent(android.provider.Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE, Uri.parse("package:com.google.android.gms")))
+            if (android.os.Build.VERSION.SDK_INT >= 34) add(Intent(android.provider.Settings.ACTION_CREDENTIAL_PROVIDER))
+            add(Intent(android.provider.Settings.ACTION_SETTINGS))
+        }
+        for (i in tries) { try { startActivity(i); return } catch (_: Exception) { } }
     }
 
     // ============================================================ autofill (My info)

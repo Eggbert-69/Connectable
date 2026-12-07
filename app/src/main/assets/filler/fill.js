@@ -52,6 +52,10 @@
     const ac = (el.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/);
     if (ac.some(t => t.startsWith("cc-") || t === "one-time-code" || t.endsWith("password"))) return null;
     for (const t of ac) if (AC[t]) return AC[t];
+    // sign-in / sign-up boxes next to a password are your password manager's job (Google Password Manager),
+    // so My info stays out of the way there
+    if (el.form && el.form.querySelector('input[type="password"]')) return null;
+    if (ac.includes("username") || ac.includes("webauthn")) return null;
     if (type === "email") return "email";
     if (type === "tel") return "phone";
     const d = describe(el);
