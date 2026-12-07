@@ -225,12 +225,16 @@ object CloseFx {
         val once = { if (!done) { done = true; closing.remove(v); end() } }
         if (!ValueAnimator.areAnimatorsEnabled()) { v.alpha = 0f; once(); return }
         try {
-            when (val fx = Ui.theme.effect) {
+            when (val fx = if (Ui.style.close == "theme") Ui.theme.effect else "") {
                 "volt" -> Ui.tvOff(v, 0xFFD8FAFF.toInt(), once)
                 "ember" -> ash(v, once)
                 "eclipse" -> swallow(v, once)
                 "halftone" -> zip(v, once)
-                else -> if (MarvelClose.handles(fx)) MarvelClose.run(v, fx, once) else Ui.tvOff(v, end = once)
+                else -> when {
+                    MarvelClose.handles(fx) -> MarvelClose.run(v, fx, once)
+                    Ui.style.close == "fade" -> fade(v, once)
+                    else -> Ui.tvOff(v, end = once)
+                }
             }
         } catch (_: Throwable) { v.alpha = 0f; once() }
     }
@@ -242,6 +246,13 @@ object CloseFx {
             addListener(object : AnimatorListenerAdapter() { override fun onAnimationEnd(a: Animator) { end() } })
             start()
         }
+    }
+
+    /** "Soft fade" in Look › Shape: the tab eases back a touch and fades out. */
+    private fun fade(v: View, end: () -> Unit) {
+        v.animate().cancel(); v.isEnabled = false
+        v.pivotX = v.width / 2f; v.pivotY = v.height / 2f
+        play(240, { f -> val e = smooth(f); v.alpha = 1f - e; v.scaleX = 1f - 0.04f * e; v.scaleY = 1f - 0.04f * e }) { end() }
     }
 
     /** Ember Forge: the card cools to grey ash, then crumbles down and away. */

@@ -152,15 +152,16 @@ data class Style(
     val glassStrength: Int = 50,      // 0 = solid, 100 = very clear
     val font: String = "mono",        // mono | sans | serif | rounded
     val compact: Boolean = false,
+    val close: String = "theme",     // how tabs close: tv | fade | theme (the hero theme's own, else old TV)
 ) {
     fun json(): org.json.JSONObject = org.json.JSONObject().put("corners", corners).put("glass", glass)
-        .put("strength", glassStrength).put("font", font).put("compact", compact)
+        .put("strength", glassStrength).put("font", font).put("compact", compact).put("close", close)
 
     companion object {
         fun of(s: String?): Style = try {
             val o = org.json.JSONObject(s ?: "{}")
             Style(o.optString("corners", "bubbly"), o.optBoolean("glass", true), o.optInt("strength", 50),
-                o.optString("font", "mono"), o.optBoolean("compact", false))
+                o.optString("font", "mono"), o.optBoolean("compact", false), o.optString("close", "theme"))
         } catch (_: Exception) { Style() }
     }
 }
