@@ -57,6 +57,8 @@ object Extensions {
     private val sessions = java.util.Collections.newSetFromMap(WeakHashMap<GeckoSession, Boolean>())
     /** Adds the next prompt without asking (built-ins, or the update of one you already have). */
     private val quiet = HashSet<String>()
+    /** Set just before the app installs Consent-O-Matic itself (its ID on addons.mozilla.org can differ). */
+    @Volatile var expectingConsent = false
 
     fun isManaged(e: WebExtension) = e.id in MANAGED || e.isBuiltIn ||
         e.metaData.name?.contains("Consent-O-Matic", true) == true
@@ -94,10 +96,13 @@ object Extensions {
         override fun onInstallPromptRequest(
             extension: WebExtension, permissions: Array<out String>, origins: Array<out String>, dataCollection: Array<out String>,
         ): GeckoResult<WebExtension.PermissionPromptResponse> {
+            // Skip the prompt only for the built-in set, or for Consent-O-Matic while the app itself is installing it.
+            // (Matching by name alone would let any add-on called "Consent-O-Matic…" install with no question asked.)
             val silent = extension.id in MANAGED || quiet.remove(extension.id) ||
-                extension.metaData.name?.contains("Consent-O-Matic", true) == true
+                (expectingConsent && extension.metaData.name?.contains("Consent-O-Matic", true) == true).also { if (it) expectingConsent = false }
             if (silent) return GeckoResult.fromValue(WebExtension.PermissionPromptResponse(true, true, false))
-            val h = host ?: return GeckoResult.fromValue(WebExtension.PermissionPromptResponse(true, false, false))
+            // no screen to ask on: say no rather than installing unseen
+            val h = host ?: return GeckoResult.fromValue(WebExtension.PermissionPromptResponse(false, false, false))
             val out = GeckoResult<WebExtension.PermissionPromptResponse>()
             val perms = describe(permissions.toList(), origins.toList())
             main.post {
@@ -110,7 +115,18 @@ object Extensions {
 
         override fun onUpdatePrompt(
             extension: WebExtension, permissions: Array<out String>, origins: Array<out String>, dataCollection: Array<out String>,
-        ): GeckoResult<AllowOrDeny> = GeckoResult.allow()
+        ): GeckoResult<AllowOrDeny> {
+            // updates that ask for more access need your OK (the built-in set is trusted)
+            if (extension.id in MANAGED || (permissions.isEmpty() && origins.isEmpty())) return GeckoResult.allow()
+            val h = host ?: return GeckoResult.deny()
+            val out = GeckoResult<AllowOrDeny>()
+            main.post {
+                h.confirmInstall("the update to ${extension.metaData.name ?: "this add-on"}", describe(permissions.toList(), origins.toList())) { ok ->
+                    out.complete(if (ok) AllowOrDeny.ALLOW else AllowOrDeny.DENY)
+                }
+            }
+            return out
+        }
     }
 
     /** Is this link an add-on file? */

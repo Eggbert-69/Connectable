@@ -7,6 +7,9 @@ import java.net.URL
 
 /** Search suggestions as you type, from the chosen search engine. */
 object Suggest {
+    /** Two threads at most, instead of a new thread for every letter typed. */
+    val pool: java.util.concurrent.ExecutorService = java.util.concurrent.Executors.newFixedThreadPool(2)
+
     fun fetch(engine: String, q: String): List<String> = try {
         val e = Uri.encode(q)
         val url = when (engine) {

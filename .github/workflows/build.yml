@@ -1,7 +1,7 @@
 name: Build Connectable
 on:
   push:
-    branches: [main]
+    # any branch builds (a compile check); only main publishes a release
   workflow_dispatch:
 permissions:
   contents: write
@@ -81,6 +81,7 @@ jobs:
         if: always()
         run: rm -f "$RUNNER_TEMP/release.jks"
       - uses: softprops/action-gh-release@v2
+        if: github.ref == 'refs/heads/main'
         with:
           tag_name: v0.29-build${{ github.run_number }}
           name: Connectable 0.29 (build ${{ github.run_number }})

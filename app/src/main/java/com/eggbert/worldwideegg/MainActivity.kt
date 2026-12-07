@@ -292,7 +292,8 @@ class MainActivity : Activity() {
             return true
         }
         val target = when (i.action) {
-            Intent.ACTION_VIEW -> i.dataString
+            // only web links from other apps: an app could otherwise hand us javascript:, file: or about: URLs
+            Intent.ACTION_VIEW -> i.dataString?.takeIf { (Uri.parse(it).scheme?.lowercase() ?: "") in setOf("http", "https") }
             Intent.ACTION_SEND -> i.getStringExtra(Intent.EXTRA_TEXT)?.let { t ->
                 Regex("""https?://\S+""").find(t)?.value ?: toUrl(t, prefs)
             }
@@ -809,6 +810,8 @@ class MainActivity : Activity() {
         refreshBar()
     }
 
+    private var suggestTask = Runnable { }
+
     private fun showSuggestions(q: String) {
         suggestList.removeAllViews()
         val query = q.trim()
@@ -831,9 +834,11 @@ class MainActivity : Activity() {
             parked.items.take(4).forEach { p -> rows += Triple("⏸  ${p.label}", "Later · " + host(p.url)) { hideKeyboard(); unpark(p) } }
         }
         rows.take(12).forEach { (title, sub, act) -> suggestList.addView(row(title, sub) { act() }) }
-        if (query.length >= 2 && prefs.suggestions && active?.private != true) {
+        // wait for a short pause in typing, so fast typing doesn't fire a web request per letter
+        main.removeCallbacks(suggestTask)
+        if (query.length >= 2 && prefs.suggestions && active?.private != true && !privacyMode) {
             val engine = prefs.engine
-            Thread {
+            suggestTask = Runnable { Suggest.pool.execute {
                 val list = Suggest.fetch(engine, query)
                 main.post {
                     if (!urlField.hasFocus() || urlField.text.toString().trim() != query || list.isEmpty()) return@post
@@ -843,7 +848,8 @@ class MainActivity : Activity() {
                         suggestList.addView(row("⌕  $sq", null) { hideKeyboard(); load(prefs.searchUrl(sq)) }, at)
                     }
                 }
-            }.start()
+            } }
+            main.postDelayed(suggestTask, 180)
         }
         suggestScroll.visibility = if (rows.isEmpty()) View.GONE else View.VISIBLE
         sizeBar()
@@ -1048,7 +1054,7 @@ class MainActivity : Activity() {
                 a.put(JSONObject().put("u", t.url).put("t", t.title).put("ts", t.lastUsed).put("d", t.desktop)
                     .put("s", t.stateJson ?: JSONObject.NULL).put("a", t === act))
             }
-            tabsFile.writeText(a.toString())
+            Io.write(tabsFile, a.toString())
         } catch (_: Exception) { }
         if (privacyMode) savePrivacyTabs()
     }
@@ -1064,7 +1070,8 @@ class MainActivity : Activity() {
                 a.put(JSONObject().put("u", t.url).put("t", t.title).put("ts", t.lastUsed).put("d", t.desktop)
                     .put("s", t.stateJson ?: JSONObject.NULL).put("a", t === act))
             }
-            Vault.write(privacyFile, a.toString())
+            val text = a.toString(); val f = privacyFile
+            Io.run { Vault.write(f, text) }
         } catch (_: Exception) { }
     }
 
@@ -1198,7 +1205,8 @@ class MainActivity : Activity() {
                 }
                 if (scheme in setOf("http", "https", "about", "data", "blob", "file", "moz-extension", "resource", "javascript", "view-source"))
                     return GeckoResult.allow()
-                openExternal(request.uri)
+                // a page can't throw you into another app on its own; ask unless you tapped something
+                if (request.hasUserGesture) openExternal(request.uri) else main.post { confirmExternal(request.uri) }
                 return GeckoResult.deny()
             }
 
@@ -1317,6 +1325,14 @@ class MainActivity : Activity() {
         if (t === active) main.post { select(t) }
     }
 
+    private fun confirmExternal(uri: String) {
+        val what = Uri.parse(uri).scheme?.let { "a \"$it:\" link" } ?: "a link"
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Open in another app?")
+            .setMessage("${host(currentUrl()).ifBlank { "This page" }} wants to open $what outside Connectable.")
+            .setPositiveButton("Open") { _, _ -> openExternal(uri) }
+            .setNegativeButton("Stay here", null).show()
+    }
+
     private fun openExternal(uri: String) {
         try {
             val i = if (uri.startsWith("intent:")) Intent.parseUri(uri, Intent.URI_INTENT_SCHEME) else Intent(Intent.ACTION_VIEW, Uri.parse(uri))
@@ -1326,7 +1342,7 @@ class MainActivity : Activity() {
             // intent: links often carry a web fallback
             try {
                 val fb = Intent.parseUri(uri, Intent.URI_INTENT_SCHEME).getStringExtra("browser_fallback_url")
-                if (fb != null) load(fb)
+                if (fb != null && (Uri.parse(fb).scheme?.lowercase() ?: "") in setOf("http", "https")) load(fb)
             } catch (_: Exception) { }
         }
     }
@@ -1492,8 +1508,9 @@ class MainActivity : Activity() {
                     val w = 420
                     val h = (bmp.height * w.toFloat() / bmp.width).toInt().coerceAtLeast(1)
                     val small = android.graphics.Bitmap.createScaledBitmap(bmp, w, h, true)
+                    if (small !== bmp) bmp.recycle()   // full-screen captures are ~20 MB on the Fold
                     t.thumb = small
-                    if (!t.private) Thread { try { thumbFile(t).outputStream().use { small.compress(android.graphics.Bitmap.CompressFormat.WEBP_LOSSY, 70, it) } } catch (_: Exception) { } }.start()
+                    if (!t.private) { val f = thumbFile(t); Io.run { f.outputStream().use { small.compress(android.graphics.Bitmap.CompressFormat.WEBP_LOSSY, 70, it) } } }
                 }
                 main.post { finish() }
             }, { main.post { finish() } })

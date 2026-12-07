@@ -60,12 +60,26 @@
     return null;
   }
 
+  // Only fill boxes you can actually see. Sites can hide extra boxes (off-screen, see-through, clipped,
+  // or inside an invisible parent) to quietly collect your address or phone along with an email.
   function visible(el) {
     if (el === document.activeElement) return true;
     const r = el.getBoundingClientRect();
-    if (r.width < 2 || r.height < 2) return false;
-    const s = getComputedStyle(el);
-    return s.visibility !== "hidden" && s.display !== "none" && s.opacity !== "0";
+    if (r.width < 4 || r.height < 4) return false;
+    const pageW = Math.max(document.documentElement.scrollWidth, innerWidth);
+    const pageH = Math.max(document.documentElement.scrollHeight, innerHeight);
+    const x = r.left + scrollX, y = r.top + scrollY;
+    if (x + r.width <= 0 || y + r.height <= 0 || x >= pageW || y >= pageH) return false;
+    if (el.checkVisibility && !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true, opacityProperty: true, visibilityProperty: true })) return false;
+    for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+      const s = getComputedStyle(n);
+      if (s.display === "none" || s.visibility === "hidden" || s.visibility === "collapse") return false;
+      if (parseFloat(s.opacity) < 0.1) return false;
+      if (s.clipPath && s.clipPath !== "none" && /inset\(\s*(50%|100%)|circle\(\s*0/.test(s.clipPath)) return false;
+      if (s.clip && /rect\(\s*0(px)?,\s*0(px)?,\s*0(px)?,\s*0(px)?\s*\)|rect\(\s*0(px)?\s+0(px)?\s+0(px)?\s+0(px)?\s*\)/.test(s.clip)) return false;
+    }
+    if (parseFloat(getComputedStyle(el).fontSize) < 4) return false;
+    return true;
   }
 
   function valueFor(kind, p, el) {

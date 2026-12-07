@@ -83,7 +83,7 @@ object Gecko {
             fun sync(id: String, url: String, want: Boolean, done: (Boolean) -> Unit) {
                 val ext = list?.firstOrNull { it.id == id || (id == CONSENT_ID && it.metaData.name?.contains("Consent-O-Matic", true) == true) }
                 when {
-                    want && ext == null -> ctl.install(url).accept({ done(true) }, { e -> Log.w("Connectable", "install $id failed", e) })
+                    want && ext == null -> run { if (id == CONSENT_ID) Extensions.expectingConsent = true; ctl.install(url) }.accept({ done(true) }, { e -> Log.w("Connectable", "install $id failed", e) })
                     !want && ext != null -> ctl.uninstall(ext).accept({ done(false) }, { })
                     want && ext != null -> { done(true); ctl.update(ext) }
                     else -> done(false)

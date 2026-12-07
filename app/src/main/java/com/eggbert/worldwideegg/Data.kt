@@ -5,6 +5,19 @@ import android.net.Uri
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.Executors
+
+/** One background thread for file writes, so saving never stalls scrolling or typing. Writes run in order. */
+object Io {
+    private val ex = Executors.newSingleThreadExecutor { r -> Thread(r, "connectable-io").apply { isDaemon = true } }
+    fun run(block: () -> Unit) = ex.execute { try { block() } catch (_: Throwable) { } }
+    /** Writes [text] to a temp file, then swaps it in, so a crash mid-write can't wipe the old copy. */
+    fun write(f: File, text: String) = run { writeNow(f, text) }
+    fun writeNow(f: File, text: String) {
+        val tmp = File(f.path + ".tmp"); tmp.writeText(text)
+        if (!tmp.renameTo(f)) { f.delete(); tmp.renameTo(f) }
+    }
+}
 
 data class Page(val url: String, val title: String, val time: Long = System.currentTimeMillis()) {
     fun json(): JSONObject = JSONObject().put("u", url).put("t", title).put("ts", time)
@@ -32,9 +45,7 @@ class PageList(context: Context, name: String, private val max: Int) {
     fun save() {
         while (items.size > max) items.removeAt(items.size - 1)
         val a = JSONArray(); items.forEach { a.put(it.json()) }
-        try {
-            val tmp = File(file.path + ".tmp"); tmp.writeText(a.toString()); tmp.renameTo(file)
-        } catch (_: Exception) { }
+        Io.write(file, a.toString())
     }
 
     /** Puts the page first, replacing any older copy of the same URL. */
