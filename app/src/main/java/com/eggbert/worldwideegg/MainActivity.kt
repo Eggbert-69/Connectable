@@ -117,7 +117,9 @@ class MainActivity : Activity() {
     private var bgIndex = 0
     private lateinit var homeSwipe: HSwipe
     private val bgTick = Runnable { nextBackground(animate = true) }
-    private var updateDownloadId = -1L
+    private var updating = false
+    private var isResumedNow = false
+    private var installOnResume = false
     private var updateReceiver: BroadcastReceiver? = null
 
     fun currentUrl() = active?.url ?: ""
@@ -194,6 +196,10 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        isResumedNow = true
+        // an update that finished downloading while you were away installs now
+        // (only once: if you cancel the installer it won't keep popping back up)
+        if (started && installOnResume) { installOnResume = false; Updater.ready(this)?.let { main.postDelayed({ if (isResumedNow) installReady(it) }, 600) } }
         checkForUpdateQuietly()
         if (!started) return
         if (!privacyMode) autoPark()
@@ -236,6 +242,7 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        isResumedNow = false
         if (started) { saveTabs(); if (privacyMode) savePrivacyTabs() }
         SearchWidget.refresh(this)
         ListWidget.refresh(this)
@@ -3136,7 +3143,7 @@ class MainActivity : Activity() {
     }
 
     private fun studioThemes(list: LinearLayout) {
-        val moods = listOf("all" to "All", "new" to "New", "hero" to "Hero", "cozy" to "Cozy", "bold" to "Bold", "calm" to "Calm", "eggiku" to "Eggiku") +
+        val moods = listOf("all" to "All", "new" to "New", "hero" to "Hero", "marvel" to "Marvel: Doomsday", "cozy" to "Cozy", "bold" to "Bold", "calm" to "Calm", "eggiku" to "Eggiku") +
             (if (Themes.custom.isNotEmpty()) listOf("mine" to "Mine") else emptyList())
         list.addView(chips(moods, stMood) { stMood = it; showStudio(false) })
         val shown = Themes.all.filter { stMood == "all" || it.moods.contains(stMood) }
@@ -4359,22 +4366,52 @@ class MainActivity : Activity() {
             startActivity(Updater.installPermissionIntent(this)); return
         }
         closeSheet()
-        try {
-            updateDownloadId = Updater.download(this, r)
-            toast("Downloading update…")
+        // already downloaded and checked: go straight to installing
+        Updater.ready(this)?.let { installReady(it); return }
+        if (updating) { toast("Still downloading the update…"); return }
+        updating = true
+        toast("Downloading update…")
+        Thread {
+            var lastShown = -1
+            val result = try {
+                Result.success(Updater.download(this, r) { pct ->
+                    // a short note every 25% so you can see it's moving
+                    if (pct / 25 > lastShown && pct < 100) { lastShown = pct / 25; if (pct >= 25) main.post { toast("Downloading update… $pct%") } }
+                })
+            } catch (e: Throwable) { Result.failure(e) }
+            main.post {
+                updating = false
+                result.onSuccess { if (isResumedNow) installReady(it) else { installOnResume = true; toast("Update downloaded · it'll install when you come back") } }
+                    .onFailure { toast("Update download failed: ${it.message ?: "no connection"}. Tap Update to try again") }
+            }
+        }.start()
+    }
+
+    /** Hands a downloaded, checked update to Android's installer, and listens for its answer. */
+    private fun installReady(apk: java.io.File) {
+        if (updateReceiver == null) {
             val rcv = object : BroadcastReceiver() {
                 override fun onReceive(c: Context, i: Intent) {
-                    val id = i.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1)
-                    if (id != updateDownloadId) return
-                    if (!Updater.install(this@MainActivity, id)) toast("Update download failed")
+                    when (i.getIntExtra(android.content.pm.PackageInstaller.EXTRA_STATUS, -999)) {
+                        android.content.pm.PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                            @Suppress("DEPRECATION") val confirm = i.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+                            if (confirm != null) runCatching { startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                                .onFailure { toast("Tap Update again to install") }
+                        }
+                        android.content.pm.PackageInstaller.STATUS_SUCCESS -> Unit // the app restarts on the new build
+                        android.content.pm.PackageInstaller.STATUS_FAILURE_ABORTED -> toast("Update cancelled · tap Update to install it")
+                        else -> toast("Couldn't install the update: ${i.getStringExtra(android.content.pm.PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "unknown error"}")
+                    }
                 }
             }
-            updateReceiver?.let { runCatching { unregisterReceiver(it) } }
             updateReceiver = rcv
-            registerReceiver(rcv, IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE), RECEIVER_EXPORTED)
-        } catch (e: Exception) {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(r.apkUrl)))
+            registerReceiver(rcv, IntentFilter(Updater.ACTION_STATUS), RECEIVER_NOT_EXPORTED)
         }
+        toast("Installing update…")
+        Thread {
+            val err = try { Updater.install(this, apk); null } catch (e: Throwable) { e.message ?: e.javaClass.simpleName }
+            if (err != null) main.post { toast("Couldn't install the update: $err") }
+        }.start()
     }
 
     private fun copy(s: String) {

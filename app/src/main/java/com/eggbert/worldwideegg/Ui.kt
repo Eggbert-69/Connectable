@@ -119,6 +119,21 @@ object Themes {
         t("ember_forge", "Ember Forge", "241A14", "6B2E0E", "16110E", "FF7A1A", "FFB547", "16110E", "new,bold,hero", "ember"),
         t("eclipse", "Eclipse", "140E13", "4A1622", "07060A", "E5304B", "F2E9E4", "07060A", "new,bold,hero", "eclipse"),
         t("halftone_hero", "Halftone Hero", "1E1A24", "5C0A3A", "111015", "FFD400", "FF5CA8", "111015", "new,bold,hero", "halftone"),
+        // Marvel: Doomsday Collection — each has its own moving background and tab close (MarvelFx.kt).
+        // A few accents/labels are a touch lighter than first specced, so they pass WCAG AA (4.5:1) on the glass.
+        t("doomsday", "Doomsday", "20291B", "38462B", "10170D", "E5D18A", "B4E7A0", "090E07", "new,bold,hero,marvel", "incursion"),
+        t("doctor_doom", "Doctor Doom", "142A20", "24543A", "0A1912", "C9DBCD", "97E8B2", "080F0B", "new,bold,hero,marvel", "doom_magic"),
+        t("spider_man", "Spider-Man", "29152C", "651D30", "101A30", "90BEFF", "FFB4B8", "0C101E", "new,bold,hero,marvel", "web_swing"),
+        t("iron_man", "Iron Man", "291719", "591C24", "211014", "F4CA78", "9BEAFF", "10090C", "new,bold,hero,marvel", "arc_reactor"),
+        t("mister_fantastic", "Mister Fantastic", "14263D", "244B78", "0B1729", "B9E4FF", "D9EEFF", "080F1D", "new,calm,hero,marvel", "elastic"),
+        t("invisible_woman", "Invisible Woman", "142B35", "21505D", "0C1C28", "A5F3FC", "C7E8FF", "080F18", "new,calm,hero,marvel", "force_field"),
+        t("human_torch", "Human Torch", "351810", "702B12", "210D08", "FFB969", "FFE29A", "160A06", "new,bold,hero,marvel", "flame_on"),
+        t("the_thing", "The Thing", "302419", "604027", "211810", "B2D6FF", "F5C997", "17110C", "new,cozy,hero,marvel", "rock_break"),
+        t("loki", "Loki", "182C18", "354A20", "101B0D", "EAD078", "B7E99B", "0B1208", "new,bold,hero,marvel", "timeline"),
+        t("thor", "Thor", "202637", "303D60", "101521", "A6D5FF", "E0E6F2", "090D16", "new,bold,hero,marvel", "bifrost"),
+        t("magneto", "Magneto", "30152D", "592343", "1D1026", "D8ADFF", "FFA8C8", "130A19", "new,bold,hero,marvel", "magnetic"),
+        t("cyclops", "Cyclops", "14213B", "263D67", "0C1426", "FFB2B7", "F9D875", "080F1C", "new,bold,hero,marvel", "optic"),
+        t("black_panther", "Black Panther", "191623", "35234E", "100D18", "C9A1FF", "E0C9FF", "09070F", "new,bold,hero,marvel", "vibranium"),
     )
 
     var custom: List<Theme> = emptyList()

@@ -45,6 +45,9 @@ class HeroFx(c: Context) : View(c) {
 
     private var start = SystemClock.uptimeMillis()
     private val d = c.resources.displayMetrics.density
+    private val marvel = MarvelWall(d)
+    // ambient backgrounds run at ~30 fps (26 ms lands on every 2nd frame at 60 Hz and every 4th at 120 Hz), which saves battery on the Fold
+    private val tick = Runnable { invalidate() }
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE; strokeJoin = Paint.Join.ROUND; strokeCap = Paint.Cap.ROUND
@@ -70,8 +73,11 @@ class HeroFx(c: Context) : View(c) {
 
     override fun onVisibilityAggregated(isVisible: Boolean) {
         super.onVisibilityAggregated(isVisible)
-        if (isVisible) invalidate()
+        // also called when the app goes to the background or comes back
+        if (isVisible) invalidate() else removeCallbacks(tick)
     }
+
+    override fun onDetachedFromWindow() { removeCallbacks(tick); super.onDetachedFromWindow() }
 
     override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
         val W = w.toFloat(); val H = h.toFloat()
@@ -109,14 +115,18 @@ class HeroFx(c: Context) : View(c) {
 
     override fun onDraw(cv: Canvas) {
         if (kind.isEmpty() || width == 0) return
-        val t = (SystemClock.uptimeMillis() - start) / 1000f
+        // with animations turned off (Developer options or Remove animations), show one still frame
+        val moving = ValueAnimator.areAnimatorsEnabled()
+        val t = if (moving) (SystemClock.uptimeMillis() - start) / 1000f else 8f
         when (kind) {
             "volt" -> volt(cv, t)
             "ember" -> ember(cv, t)
             "eclipse" -> eclipse(cv, t)
             "halftone" -> halftone(cv, t)
+            else -> if (kind in MarvelWall.kinds) marvel.draw(cv, kind, t, width, height)
         }
-        if (isShown) postInvalidateOnAnimation()
+        removeCallbacks(tick)
+        if (moving && isShown) postDelayed(tick, 26)
     }
 
     private fun wave(t: Float, period: Float) = 0.5f + 0.5f * sin(t * 2f * PI.toFloat() / period)
@@ -205,12 +215,24 @@ class HeroFx(c: Context) : View(c) {
 
 /** How a closing tab leaves the screen. Each hero theme has its own; everything else switches off like an old TV. */
 object CloseFx {
-    fun run(v: View, end: () -> Unit) = when (Ui.theme.effect) {
-        "volt" -> Ui.tvOff(v, 0xFFD8FAFF.toInt(), end)
-        "ember" -> ash(v, end)
-        "eclipse" -> swallow(v, end)
-        "halftone" -> zip(v, end)
-        else -> Ui.tvOff(v, end = end)
+    /** Views that are already on their way out, so a second tap on × doesn't close a second tab. */
+    private val closing = java.util.Collections.newSetFromMap(java.util.WeakHashMap<View, Boolean>())
+
+    fun run(v: View, end: () -> Unit) {
+        if (!closing.add(v)) return
+        var done = false
+        // [end] runs exactly once, whatever happens to the animation
+        val once = { if (!done) { done = true; closing.remove(v); end() } }
+        if (!ValueAnimator.areAnimatorsEnabled()) { v.alpha = 0f; once(); return }
+        try {
+            when (val fx = Ui.theme.effect) {
+                "volt" -> Ui.tvOff(v, 0xFFD8FAFF.toInt(), once)
+                "ember" -> ash(v, once)
+                "eclipse" -> swallow(v, once)
+                "halftone" -> zip(v, once)
+                else -> if (MarvelClose.handles(fx)) MarvelClose.run(v, fx, once) else Ui.tvOff(v, end = once)
+            }
+        } catch (_: Throwable) { v.alpha = 0f; once() }
     }
 
     private fun play(ms: Long, step: (Float) -> Unit, end: () -> Unit) {
