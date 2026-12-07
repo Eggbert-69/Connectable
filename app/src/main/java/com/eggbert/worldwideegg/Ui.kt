@@ -20,6 +20,7 @@ data class Theme(
     val bg: Int,                                         // app background
     val moods: Set<String> = emptySet(),
     val custom: Boolean = false,
+    val effect: String = "",                             // hero themes: moving home background + their own tab close (see Fx.kt)
 ) {
     fun json(): org.json.JSONObject = org.json.JSONObject().put("id", id).put("name", name)
         .put("a", glassA).put("b", glassB).put("c", glassC).put("accent", accent).put("label", label).put("bg", bg)
@@ -43,8 +44,8 @@ data class Theme(
 
 object Themes {
     private fun c(hex: String) = android.graphics.Color.parseColor("#$hex")
-    private fun t(id: String, name: String, a: String, b: String, cc: String, accent: String, label: String, bg: String, moods: String) =
-        Theme(id, name, c(a), c(b), c(cc), c(accent), c(label), c(bg), moods.split(',').filter { it.isNotBlank() }.toSet())
+    private fun t(id: String, name: String, a: String, b: String, cc: String, accent: String, label: String, bg: String, moods: String, effect: String = "") =
+        Theme(id, name, c(a), c(b), c(cc), c(accent), c(label), c(bg), moods.split(',').filter { it.isNotBlank() }.toSet(), effect = effect)
 
     val builtIn = listOf(
         t("garden", "Garden", "3A2A1A", "34301E", "20261B", "F0C890", "F0C890", "141210", "eggiku"),
@@ -113,6 +114,11 @@ object Themes {
         t("volcanic", "Volcanic", "191514", "4F2311", "0A0807", "FF6A2B", "A8998F", "0A0807", "new,bold"),
         t("yinyang", "Yin & Yang", "313131", "313131", "1E1E1E", "FFFFFF", "FFFFFF", "1E1E1E", "bold"),
         t("yotsuba", "Yotsuba", "332723", "862200", "211A18", "FFB59D", "D7C68D", "211A18", "cozy"),
+        // hero themes: each one animates the home screen and closes tabs its own way
+        t("voltline", "Voltline", "121C40", "0F3A5C", "0B1026", "3FE0FF", "FFE14D", "0B1026", "new,bold,hero", "volt"),
+        t("ember_forge", "Ember Forge", "241A14", "6B2E0E", "16110E", "FF7A1A", "FFB547", "16110E", "new,bold,hero", "ember"),
+        t("eclipse", "Eclipse", "140E13", "4A1622", "07060A", "E5304B", "F2E9E4", "07060A", "new,bold,hero", "eclipse"),
+        t("halftone_hero", "Halftone Hero", "1E1A24", "5C0A3A", "111015", "FFD400", "FF5CA8", "111015", "new,bold,hero", "halftone"),
     )
 
     var custom: List<Theme> = emptyList()
@@ -272,11 +278,11 @@ object Ui {
      * Old-TV switch-off: the picture brightens as it squashes into a thin glowing line,
      * the line shrinks to a dot, and the dot fades out. Calls [end] when it's gone.
      */
-    fun tvOff(v: View, end: () -> Unit) {
+    fun tvOff(v: View, glowColor: Int = Color.WHITE, end: () -> Unit) {
         v.animate().cancel()
         v.isEnabled = false
         v.pivotX = v.width / 2f; v.pivotY = v.height / 2f
-        val glow = android.graphics.drawable.ColorDrawable(Color.WHITE).apply { alpha = 0 }
+        val glow = android.graphics.drawable.ColorDrawable(glowColor).apply { alpha = 0 }
         v.foreground = glow
         val minY = (dp(v.context, 2.5f) / v.height.coerceAtLeast(1)).coerceAtMost(0.05f)
         android.animation.ValueAnimator.ofFloat(0f, 1f).apply {

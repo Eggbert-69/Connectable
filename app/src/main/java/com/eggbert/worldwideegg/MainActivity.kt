@@ -112,6 +112,7 @@ class MainActivity : Activity() {
     private lateinit var homeWrap: FrameLayout
     private lateinit var homeBgA: android.widget.ImageView
     private lateinit var homeBgB: android.widget.ImageView
+    private lateinit var homeFx: HeroFx
     private lateinit var homeScrim: View
     private var bgIndex = 0
     private lateinit var homeSwipe: HSwipe
@@ -404,6 +405,8 @@ class MainActivity : Activity() {
         homeWrap.addView(homeBgA, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         homeWrap.addView(homeBgB, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         homeWrap.addView(homeScrim, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        homeFx = HeroFx(this)
+        homeWrap.addView(homeFx, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         homeCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL }
         home = ScrollView(this).apply {
             addView(homeCol, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -998,7 +1001,7 @@ class MainActivity : Activity() {
             root.addView(tube, at, lp()); root.addView(img, at + 1, lp())
             closeTab(t)
             img.post {
-                Ui.tvOff(img) {
+                CloseFx.run(img) {
                     root.removeView(img)
                     tube.animate().alpha(0f).setDuration(220).withEndAction { root.removeView(tube) }.start()
                 }
@@ -1627,7 +1630,7 @@ class MainActivity : Activity() {
                     gravity = Gravity.CENTER
                     background = android.graphics.drawable.GradientDrawable().apply { shape = android.graphics.drawable.GradientDrawable.OVAL; setColor(Color.parseColor("#B3000000")) }
                     // switches off like an old TV, then the others slide over to fill the gap
-                    setOnClickListener { Ui.tvOff(card) { closeTab(t); rebuildGrid() } }
+                    setOnClickListener { CloseFx.run(card) { closeTab(t); rebuildGrid() } }
                 }, FrameLayout.LayoutParams(dp(30), dp(30), Gravity.TOP or Gravity.END).apply { setMargins(0, dp(8), dp(8), 0) })
                 card.addView(frame, LinearLayout.LayoutParams(MATCH_PARENT, thumbH))
                 val label = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(4), dp(7), dp(4), 0) }
@@ -3133,7 +3136,7 @@ class MainActivity : Activity() {
     }
 
     private fun studioThemes(list: LinearLayout) {
-        val moods = listOf("all" to "All", "new" to "New", "cozy" to "Cozy", "bold" to "Bold", "calm" to "Calm", "eggiku" to "Eggiku") +
+        val moods = listOf("all" to "All", "new" to "New", "hero" to "Hero", "cozy" to "Cozy", "bold" to "Bold", "calm" to "Calm", "eggiku" to "Eggiku") +
             (if (Themes.custom.isNotEmpty()) listOf("mine" to "Mine") else emptyList())
         list.addView(chips(moods, stMood) { stMood = it; showStudio(false) })
         val shown = Themes.all.filter { stMood == "all" || it.moods.contains(stMood) }
@@ -3380,6 +3383,7 @@ class MainActivity : Activity() {
             homeBgA.imageAlpha = 150
             homeBgA.background = android.graphics.drawable.ColorDrawable(Color.BLACK)
             homeScrim.background = null
+            if (::homeFx.isInitialized) homeFx.kind = ""
             return
         }
         homeBgA.scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
@@ -3390,6 +3394,8 @@ class MainActivity : Activity() {
             homeBgA.scaleX = 1f; homeBgA.scaleY = 1f
             homeBgA.background = if (prefs.homeBg == "plain") null else glowDrawable(th)
         } else homeBgA.background = null
+        // hero themes move behind the home screen (not over your own photos)
+        if (::homeFx.isInitialized) homeFx.kind = if (photos) "" else th.effect
         // darken the top and bottom so text stays readable over photos
         homeScrim.background = android.graphics.drawable.GradientDrawable(android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
             if (photos) intArrayOf(0xB3000000.toInt(), 0x33000000, 0x40000000, 0xCC000000.toInt()) else intArrayOf(0, 0))
