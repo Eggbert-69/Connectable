@@ -33,6 +33,10 @@ jobs:
             echo "::error::Missing KEYSTORE_BASE64 secret (Settings > Secrets and variables > Actions)."
             exit 1
           fi
+          if [ -z "$RAW_STORE_PASSWORD" ] || [ -z "$RAW_KEY_PASSWORD" ]; then
+            echo "::error::KEYSTORE_PASSWORD and/or KEY_PASSWORD secret is missing or empty (names must match exactly, under Repository secrets)."
+            exit 1
+          fi
           echo "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/release.jks"
           echo "SIGNING_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
           # Pasted secrets can pick up stray spaces/line breaks; trim, then show lengths only (expected 32)
