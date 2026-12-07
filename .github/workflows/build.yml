@@ -37,10 +37,26 @@ jobs:
         env:
           SIGNING_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           SIGNING_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+      # Re-sign with the key rotation proof so phones with the old-key build accept this update.
+      # .github/signing/lineage.bin links the old key to the new one; the old key can't roll back.
+      - name: Add key rotation proof
+        env:
+          SIGNING_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -e
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT"/apksigner sign \
+            --ks "$SIGNING_KEYSTORE_PATH" --ks-type PKCS12 --ks-key-alias connectable \
+            --ks-pass env:SIGNING_STORE_PASSWORD --key-pass env:SIGNING_KEY_PASSWORD \
+            --v1-signing-enabled false --v2-signing-enabled false --v3-signing-enabled true \
+            --lineage .github/signing/lineage.bin --rotation-min-sdk-version 28 \
+            --out Connectable.apk app/build/outputs/apk/release/app-release.apk
+          "$BT"/apksigner verify -v --print-certs Connectable.apk
+          "$BT"/apksigner lineage --in Connectable.apk --print-certs
       - name: Remove keystore
         if: always()
         run: rm -f "$RUNNER_TEMP/release.jks"
-      - run: cp app/build/outputs/apk/release/app-release.apk Connectable.apk
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: v0.29-build${{ github.run_number }}

@@ -27,6 +27,10 @@ android {
                 storePassword = System.getenv("SIGNING_STORE_PASSWORD")
                 keyAlias = System.getenv("SIGNING_KEY_ALIAS") ?: "connectable"
                 keyPassword = System.getenv("SIGNING_KEY_PASSWORD")
+                // v3 only (minSdk 31): CI then adds the old-to-new key rotation proof with apksigner
+                enableV1Signing = false
+                enableV2Signing = false
+                enableV3Signing = true
             }
         }
     }
