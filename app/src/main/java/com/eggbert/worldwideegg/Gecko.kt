@@ -23,7 +23,7 @@ object Gecko {
     private const val CONSENT_ID = "gdpr@cavi.au.dk"
 
     fun colorScheme(c: Context) =
-        if (Prefs(c).darkMode == "off") GeckoRuntimeSettings.COLOR_SCHEME_SYSTEM else GeckoRuntimeSettings.COLOR_SCHEME_DARK
+        if (Prefs(c).darkMode == "off") GeckoRuntimeSettings.COLOR_SCHEME_LIGHT else GeckoRuntimeSettings.COLOR_SCHEME_DARK
 
     /** Applies the dark-mode setting right away. */
     fun applyDarkMode(c: Context) {
@@ -133,6 +133,7 @@ class Tab(var url: String, var title: String = "", var lastUsed: Long = System.c
     var stateJson: String? = null
     var thumb: android.graphics.Bitmap? = null
     var private = false
+    val privateSiteChoices = HashMap<Pair<String, String>, Int>()
     var secure = true
     /** Page language the engine detected, for Translate. */
     var pageLang: String? = null

@@ -23,6 +23,8 @@ jobs:
           gradle -q :app:geckoApi | tee /tmp/gecko.txt
           JAR=$(grep GECKOJAR /tmp/gecko.txt | head -1 | cut -d' ' -f2)
           for c in $(cat .github/api-dump); do javap -cp "$JAR" "$c" || true; done
+      - name: Run tests
+        run: gradle :app:testDebugUnitTest
       - name: Restore signing keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}

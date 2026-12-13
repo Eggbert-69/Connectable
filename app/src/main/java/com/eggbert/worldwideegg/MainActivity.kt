@@ -82,6 +82,7 @@ class MainActivity : Activity() {
     private var normalActive: Tab? = null
     private var privacyActive: Tab? = null
     private var active: Tab? = null
+    private val privatePayHints = HashSet<String>()
 
     // views
     private lateinit var root: FrameLayout
@@ -257,6 +258,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (started && privacyMode) privacyTabs.forEach { closeSession(it) }
         updateReceiver?.let { runCatching { unregisterReceiver(it) } }
         super.onDestroy()
     }
@@ -272,7 +274,11 @@ class MainActivity : Activity() {
         when (requestCode) {
             REQ_FILE -> prompts.onFileResult(if (resultCode == RESULT_OK) data else null)
             REQ_IMPORT -> if (resultCode == RESULT_OK) data?.data?.let { runImport(it) }
-            REQ_BG -> if (resultCode == RESULT_OK && data != null) savePickedPhotos(data)
+            REQ_BG -> {
+                val studio = photoPickStudio
+                photoPickStudio = null
+                if (resultCode == RESULT_OK && data != null) savePickedPhotos(data, studio)
+            }
             REQ_THEME_PHOTO -> if (resultCode == RESULT_OK) data?.data?.let { readThemePhoto(it) }
             REQ_XPI -> if (resultCode == RESULT_OK) data?.data?.let { Extensions.installFile(this, it) }
         }
@@ -282,6 +288,11 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_PERM) prompts.onAndroidPermissionResult(grantResults.isNotEmpty() && grantResults.all { it == 0 })
         if (requestCode == REQ_CAL) refreshGlance(fetch = false)
+        if (requestCode == REQ_NOTIFY) {
+            notifyPromptPending = false
+            reminderAfterPrompt?.let { reminderSaved(it) }
+            reminderAfterPrompt = null
+        }
     }
 
     private fun handleIntent(i: Intent?): Boolean {
@@ -389,8 +400,8 @@ class MainActivity : Activity() {
                     android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
                         if (moved) {
                             // this site keeps it, and it becomes the starting point for sites you haven't set
-                            prefs.unfoldedPad = live
-                            active?.url?.let { prefs.setSite("pad", host(it), live) }
+                            if (!privacyMode) prefs.unfoldedPad = live
+                            active?.let { setSite(it, "pad", live) }
                             padLabel.animate().alpha(0f).setStartDelay(500).setDuration(250).withEndAction { padLabel.visibility = View.GONE }.start()
                         }
                     }
@@ -817,9 +828,10 @@ class MainActivity : Activity() {
 
     private fun load(url: String) {
         val t = active ?: newTab("", select = true)
+        if (t !in tabs) return
         t.url = url
         showHome(false)
-        val s = ensureSession(t)
+        val s = ensureSession(t) ?: return
         s.loadUri(url)
         attachWhenOpen(s, 0)
         refreshBar()
@@ -887,9 +899,9 @@ class MainActivity : Activity() {
 
     // ============================================================ tabs
 
-    private fun newTab(url: String, select: Boolean, after: Tab? = active, private: Boolean = privacyMode): Tab {
+    private fun newTab(url: String, select: Boolean, after: Tab? = active): Tab {
         val t = Tab(url)
-        t.private = private
+        t.private = privacyMode
         val idx = after?.let { tabs.indexOf(it) + 1 } ?: tabs.size
         tabs.add(idx.coerceIn(0, tabs.size), t)
         if (select) {
@@ -908,12 +920,12 @@ class MainActivity : Activity() {
     }
 
     private fun select(t: Tab) {
+        if (t !in tabs) return
         // picking the tab that's in the right-hand pane swaps the two sides
         if (splitTab === t) {
             gecko2.releaseSession()
             val prev = active
-            splitTab = if (prev != null && prev !== t && prev.url.isNotBlank()) prev else null
-            if (splitTab == null) exitSplit()
+            if (prev != null && prev in tabs && prev !== t && prev.url.isNotBlank()) splitTab = prev else exitSplit()
         }
         if (active !== t && grid == null) capture()
         if (active !== t) hideFillStrip()
@@ -925,19 +937,20 @@ class MainActivity : Activity() {
             prev?.session?.let { runtime.webExtensionController.setTabActive(it, false) }
             gecko.releaseSession()
         } else {
-            val s = ensureSession(t)
+            val s = ensureSession(t) ?: return
             attachWhenOpen(s, 0)
         }
         if (minimized) setMinimized(false)
         showHome(t.url.isBlank())
         refreshBar(); refreshTabPill(); trimSessions(); saveTabsSoon()
         applySite()
-        if (splitTab != null) main.postDelayed({ showSplitPane(0) }, 60)
+        splitTab?.let { st -> main.postDelayed({ showSplitPane(st, 0) }, 60) }
         showBuddy(t.url.isNotBlank() && t.progress < 100)
     }
 
     private fun attachWhenOpen(s: GeckoSession, tries: Int) {
-        if (active?.session !== s) return
+        val t = active ?: return
+        if (t !in tabs || t.session !== s) return
         if (!s.isOpen) {
             if (tries < 40) main.postDelayed({ attachWhenOpen(s, tries + 1) }, 50)
             return
@@ -945,7 +958,7 @@ class MainActivity : Activity() {
         if (gecko.session !== s) {
             // hold a picture of the page we're switching to over the view while it redraws,
             // so there's no solid-colour flash or flicker (popups opening and closing did this twice)
-            val pic = tabs.firstOrNull { it.session === s }?.thumb
+            val pic = t.thumb
             if (pic != null && ::switchCover.isInitialized) {
                 switchCover.animate().cancel()
                 switchCover.setImageBitmap(pic); switchCover.alpha = 1f; switchCover.visibility = View.VISIBLE
@@ -959,12 +972,14 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun ensureSession(t: Tab): GeckoSession {
+    private fun ensureSession(t: Tab): GeckoSession? {
+        if (t !in tabs) return null
         t.session?.let { return it }
-        t.unprotected = prefs.site("trust", host(t.url)) == 1
-        val s = Gecko.newSession(t.desktop || prefs.desktopSites, t.private, !t.unprotected)
-        attach(t, s)
+        if (t.parentId < 0) t.unprotected = paused(t)
+        if (t.private && t.parentId < 0) t.desktop = privateDesktop(t)
+        val s = Gecko.newSession(t.desktop || (!t.private && prefs.desktopSites), t.private, !t.unprotected)
         t.session = s
+        attach(t, s)
         s.open(runtime)
         val state = t.stateJson
         var restored = false
@@ -978,7 +993,16 @@ class MainActivity : Activity() {
 
     private fun trimSessions() {
         val live = tabs.filter { it.session != null && it !== active && it !== splitTab }.sortedByDescending { it.lastUsed }
-        live.drop(MAX_LIVE_SESSIONS - 1).forEach { t -> t.session?.close(); t.session = null }
+        live.drop(MAX_LIVE_SESSIONS - 1).forEach { closeSession(it) }
+    }
+
+    private fun closeSession(t: Tab) {
+        val s = t.session ?: return
+        t.session = null
+        if (gecko.session === s) gecko.releaseSession()
+        if (gecko2.session === s) gecko2.releaseSession()
+        MediaService.close(this, s)
+        s.close()
     }
 
     private fun closeTab(t: Tab, park: Boolean = false) {
@@ -986,9 +1010,8 @@ class MainActivity : Activity() {
         if (i < 0) return
         if (park && t.url.isNotBlank() && !t.private) parked.addFront(Page(t.url, t.title))
         tabs.removeAt(i)
-        if (gecko.session === t.session) gecko.releaseSession()
         if (t === splitTab) exitSplit()
-        t.session?.close(); t.session = null
+        closeSession(t)
         if (t === active) {
             active = null
             val next = tabs.firstOrNull { it.id == t.parentId } ?: tabs.getOrNull(i) ?: tabs.getOrNull(i - 1)
@@ -999,20 +1022,24 @@ class MainActivity : Activity() {
 
     /** Closes the tab you're looking at like an old TV switching off, instead of just cutting to the next page. */
     private fun closeTabOnScreen(t: Tab) {
+        if (t !in tabs) return
         if (t !== active || homeWrap.visibility == View.VISIBLE || grid != null || gecko.width == 0) { closeTab(t); return }
+        val s = t.session
         capture {
+            if (t !in tabs || t.session !== s) return@capture
             val bmp = t.thumb
-            if (bmp == null || !tabs.contains(t)) { closeTab(t); return@capture }
+            if (bmp == null || t !== active) { closeTab(t); return@capture }
             val at = root.indexOfChild(gecko) + 1
             val lp = { FrameLayout.LayoutParams(gecko.width, gecko.height, Gravity.TOP).apply { topMargin = (gecko.layoutParams as FrameLayout.LayoutParams).topMargin } }
             val tube = View(this).apply { setBackgroundColor(Color.BLACK) }
             val img = android.widget.ImageView(this).apply { setImageBitmap(bmp); scaleType = android.widget.ImageView.ScaleType.FIT_XY }
             root.addView(tube, at, lp()); root.addView(img, at + 1, lp())
+            tabTransitions.add(tube); tabTransitions.add(img)
             closeTab(t)
             img.post {
-                CloseFx.run(img) {
-                    root.removeView(img)
-                    tube.animate().alpha(0f).setDuration(220).withEndAction { root.removeView(tube) }.start()
+                if (img in tabTransitions) CloseFx.run(img) {
+                    removeTabTransition(img)
+                    tube.animate().alpha(0f).setDuration(220).withEndAction { removeTabTransition(tube) }.start()
                 }
             }
         }
@@ -1028,12 +1055,16 @@ class MainActivity : Activity() {
 
     private fun fire() {
         root.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        closeSheet(animate = false); closeGrid(null, animate = false)
+        exitSplit()
+        if (fullscreen) setFullscreen(false)
         gecko.releaseSession()
-        (normalTabs + privacyTabs).forEach { t -> t.session?.close(); t.session = null; t.thumb = null }
+        val closing = normalTabs + privacyTabs
         normalTabs.clear(); privacyTabs.clear(); privacyFile.delete()
+        closing.forEach { t -> closeSession(t); t.thumb = null }
         val appCtx = applicationContext
         Io.run { privacyFile.delete(); thumbDir.listFiles()?.forEach { it.delete() }; Prompts.clearUploads(appCtx) }   // and again after any save still queued
-        if (privacyMode) { privacyMode = false; window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE) }
+        if (privacyMode) { privacyMode = false; privatePayHints.clear(); clearTabTransitions(); window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE) }
         tabs = normalTabs; active = null; normalActive = null; privacyActive = null
         history.items.clear(); history.save()
         thumbDir.listFiles()?.forEach { it.delete() }
@@ -1066,7 +1097,7 @@ class MainActivity : Activity() {
     /** What gets saved per tab, copied on the main thread (cheap) so the JSON can be built off it. */
     private class TabSnap(val u: String, val t: String, val ts: Long, val d: Boolean, val s: String?, val a: Boolean)
 
-    private fun snap(list: List<Tab>, act: Tab?) = list.map { TabSnap(it.url, it.title, it.lastUsed, it.desktop, it.stateJson, it === act) }
+    private fun snap(list: List<Tab>, act: Tab?) = list.map { TabSnap(it.url, it.title, it.lastUsed, it.desktop && !it.private, it.stateJson, it === act) }
 
     private fun tabsJson(list: List<TabSnap>): String {
         val a = JSONArray()
@@ -1130,20 +1161,20 @@ class MainActivity : Activity() {
     }
 
     private fun enterPrivacy() {
-        if (privacyMode) return
-        closeSheet(animate = false); if (grid != null) closeGrid(null)
-        capture {
-            normalActive = active
-            gecko.releaseSession()
-            loadPrivacyTabs()
-            privacyMode = true
-            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
-            applyHomeBackground()
-            tabs = privacyTabs
-            active = null
-            if (tabs.isEmpty()) newTab("", select = true) else select(privacyActive ?: tabs.maxByOrNull { it.lastUsed }!!)
-            toast("🕶 Privacy mode · locks when you leave the app")
-        }
+        if (privacyMode || isDestroyed || isFinishing) return
+        closeSheet(animate = false); closeGrid(null, animate = false)
+        capture()
+        exitSplit()
+        clearTabTransitions()
+        if (fullscreen) setFullscreen(false)
+        normalActive = active
+        gecko.releaseSession()
+        loadPrivacyTabs()
+        privacyMode = true; tabs = privacyTabs; active = null
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        applyHomeBackground()
+        if (tabs.isEmpty()) newTab("", select = true) else select(privacyActive ?: tabs.maxByOrNull { it.lastUsed }!!)
+        toast("🕶 Privacy mode · locks when you leave the app")
     }
 
     private fun exitPrivacy(locked: Boolean) {
@@ -1151,23 +1182,48 @@ class MainActivity : Activity() {
         privacyActive = active
         savePrivacyTabs()
         if (sheet != null) closeSheet(animate = false)
-        if (grid != null) closeGrid(null)
+        closeGrid(null, animate = false)
+        exitSplit()
+        clearTabTransitions()
+        if (fullscreen) setFullscreen(false)
         gecko.releaseSession()
         // closing every private session also wipes Privacy mode's cookies
-        privacyTabs.forEach { t -> t.session?.close(); t.session = null; t.thumb = null }
-        privacyTabs.clear(); privacyActive = null
-        privacyMode = false
+        val closing = privacyTabs.toList()
+        privacyTabs.clear(); privacyActive = null; active = null
+        closing.forEach { t -> closeSession(t); t.thumb = null }
+        privatePayHints.clear()
+        privacyMode = false; tabs = normalTabs
         Prompts.clearUploads(this)   // don't leave copies of files sent from Privacy mode lying around
         window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
         homeBgA.setImageDrawable(null)
         if (homeWrap.visibility == View.VISIBLE) nextBackground(false) else applyHomeBackground()
         scheduleBg()
-        tabs = normalTabs
-        active = null
         val back = normalActive?.takeIf { it in tabs } ?: tabs.maxByOrNull { it.lastUsed }
         normalActive = null
         if (back != null) select(back) else newTab("", select = true)
         if (!locked) toast("Privacy mode locked")
+    }
+
+    private val tabTransitions = HashSet<View>()
+    private var pageDialog: AlertDialog? = null
+
+    private fun clearTabTransitions() {
+        switchCover.animate().cancel()
+        switchCover.visibility = View.GONE; switchCover.setImageDrawable(null)
+        tabTransitions.toList().forEach { removeTabTransition(it) }
+        pageDialog?.dismiss(); pageDialog = null
+    }
+
+    private fun removeTabTransition(view: View) {
+        tabTransitions.remove(view)
+        root.removeView(view)
+    }
+
+    private fun showPageDialog(dialog: AlertDialog) {
+        pageDialog?.dismiss()
+        pageDialog = dialog
+        dialog.setOnDismissListener { if (pageDialog === dialog) pageDialog = null }
+        dialog.show()
     }
 
     private fun restoreTabs() {
@@ -1187,6 +1243,7 @@ class MainActivity : Activity() {
     // ============================================================ gecko delegates
 
     private fun attach(t: Tab, s: GeckoSession) {
+        fun current() = t.session === s && t in tabs
         s.promptDelegate = prompts
         Autofill.attach(s)
         Extensions.attach(s)
@@ -1194,72 +1251,87 @@ class MainActivity : Activity() {
 
         s.navigationDelegate = object : GeckoSession.NavigationDelegate {
             override fun onLocationChange(session: GeckoSession, url: String?, perms: List<GeckoSession.PermissionDelegate.ContentPermission>, hasUserGesture: Boolean) {
+                if (t.session !== s) return
                 if (url != null && url != "about:blank") t.url = url
+                if (t !in tabs) return
                 if (t === active) { refreshBar(); applySite() }
                 if (url != null && t === active && payWords.containsMatchIn(url)) {
                     val h = host(url)
-                    if (prefs.site("trust", h) != 1 && prefs.site("payhint", h) != 1) {
-                        prefs.setSite("payhint", h, 1)
-                        main.postDelayed({ toast("Paying here? If checkout fails, tap ⋯ › Pause here") }, 1200)
+                    if (!paused(t) && (if (t.private) h !in privatePayHints else site(t, "payhint", h) != 1)) {
+                        if (!t.private) setSite(t, "payhint", 1, h)
+                        main.postDelayed({
+                            if (t in tabs && t === active && host(t.url) == h && (!t.private || privatePayHints.add(h)))
+                                toast("Paying here? If checkout fails, tap ⋯ › Pause here")
+                        }, 1200)
                     }
                 }
-                // this site was last used as a desktop site: open it that way again
-                if (url != null && url.startsWith("http") && !t.desktop && prefs.site("desk", host(url)) == 1) main.post { if (!t.desktop) toggleDesktop(t) }
-                // protection follows the site: off on sites you paused, back on when you leave them (pop-ups keep their opener's)
-                if (url != null && url.startsWith("http") && t.parentId < 0) {
-                    val want = prefs.site("trust", host(url)) == 1
-                    if (want != t.unprotected) main.post { if (t.url == url && want != t.unprotected) restartSession(t) }
+                if (url != null && url.startsWith("http")) {
+                    // Pop-ups keep their opener's protection. Other tabs follow each site's settings.
+                    val desktop = if (t.private && t.parentId < 0) privateDesktop(t) else t.desktop || site(t, "desk") == 1
+                    val unprotected = if (t.parentId < 0) paused(t) else t.unprotected
+                    if (desktop != t.desktop || unprotected != t.unprotected) main.post {
+                        if (current() && t.url == url) {
+                            t.desktop = desktop
+                            restartSession(t, inPlace = true)
+                        }
+                    }
                 }
                 saveTabsSoon()
             }
-            override fun onCanGoBack(session: GeckoSession, canGoBack: Boolean) { t.canGoBack = canGoBack }
-            override fun onCanGoForward(session: GeckoSession, canGoForward: Boolean) { t.canGoForward = canGoForward }
+            override fun onCanGoBack(session: GeckoSession, canGoBack: Boolean) { if (t.session === s) t.canGoBack = canGoBack }
+            override fun onCanGoForward(session: GeckoSession, canGoForward: Boolean) { if (t.session === s) t.canGoForward = canGoForward }
 
             override fun onLoadRequest(session: GeckoSession, request: GeckoSession.NavigationDelegate.LoadRequest): GeckoResult<AllowOrDeny> {
+                if (t.session !== s || (t.private && !current())) return GeckoResult.deny()
                 val scheme = Uri.parse(request.uri).scheme?.lowercase() ?: return GeckoResult.allow()
                 // "Add to Firefox" on addons.mozilla.org (or any .xpi link): add it here instead of downloading it
                 if ((scheme == "https" || scheme == "http") && Extensions.isXpi(request.uri)) {
-                    main.post { Extensions.installUrl(request.uri) }
+                    main.post { if (current()) Extensions.installUrl(request.uri) }
                     return GeckoResult.deny()
                 }
                 if (scheme in setOf("http", "https", "about", "data", "blob", "file", "moz-extension", "resource", "javascript", "view-source"))
                     return GeckoResult.allow()
+                if (!current()) return GeckoResult.deny()
                 // a page can't throw you into another app on its own; ask unless you tapped something
-                if (request.hasUserGesture) openExternal(request.uri) else main.post { confirmExternal(request.uri) }
+                if (request.hasUserGesture) openExternal(request.uri) else main.post { if (current()) confirmExternal(request.uri) { current() } }
                 return GeckoResult.deny()
             }
 
-            override fun onNewSession(session: GeckoSession, uri: String): GeckoResult<GeckoSession> {
+            override fun onNewSession(session: GeckoSession, uri: String): GeckoResult<GeckoSession>? {
+                if (!current()) return null
                 val nt = Tab(uri)
                 nt.parentId = t.id
                 nt.private = t.private
+                nt.desktop = t.desktop
                 nt.unprotected = t.unprotected   // checkout pop-ups follow the page that opened them
-                val ns = Gecko.newSession(t.desktop || prefs.desktopSites, t.private, !t.unprotected)
-                attach(nt, ns)
-                nt.session = ns
                 tabs.add((tabs.indexOf(t) + 1).coerceIn(0, tabs.size), nt)
-                main.post { select(nt) }
+                val ns = Gecko.newSession(t.desktop || (!t.private && prefs.desktopSites), t.private, !t.unprotected)
+                nt.session = ns
+                attach(nt, ns)
+                main.post { if (nt.session === ns) select(nt) }
                 return GeckoResult.fromValue(ns)
             }
         }
 
         s.contentDelegate = object : GeckoSession.ContentDelegate {
             override fun onTitleChange(session: GeckoSession, title: String?) {
+                if (t.session !== s) return
                 t.title = title ?: ""
                 if (t === active) refreshBar()
             }
-            override fun onFullScreen(session: GeckoSession, fullScreen: Boolean) { if (t === active) setFullscreen(fullScreen) }
+            override fun onFullScreen(session: GeckoSession, fullScreen: Boolean) { if (current() && t === active) setFullscreen(fullScreen) }
             override fun onContextMenu(session: GeckoSession, screenX: Int, screenY: Int, element: GeckoSession.ContentDelegate.ContextElement) {
-                showContextMenu(t, element)
+                if (current()) showContextMenu(t, element)
             }
             override fun onExternalResponse(session: GeckoSession, response: WebResponse) {
+                if (!current()) { runCatching { response.body?.close() }; return }
                 val type = response.headers.entries.firstOrNull { it.key.equals("content-type", true) }?.value
                 if (Extensions.isXpi(response.uri, type)) { try { response.body?.close() } catch (_: Exception) { }; Extensions.installUrl(response.uri); return }
                 Downloads.save(this@MainActivity, response)
             }
-            override fun onCloseRequest(session: GeckoSession) { closeTabOnScreen(t) }
-            override fun onCrash(session: GeckoSession) { recover(t) }
-            override fun onKill(session: GeckoSession) { recover(t) }
+            override fun onCloseRequest(session: GeckoSession) { if (current()) closeTabOnScreen(t) }
+            override fun onCrash(session: GeckoSession) { if (t.session === s) recover(t) }
+            override fun onKill(session: GeckoSession) { if (t.session === s) recover(t) }
         }
 
         try {
@@ -1273,29 +1345,33 @@ class MainActivity : Activity() {
         s.mediaSessionDelegate = object : org.mozilla.geckoview.MediaSession.Delegate {
             override fun onActivated(session: GeckoSession, ms: org.mozilla.geckoview.MediaSession) { }
             override fun onPlay(session: GeckoSession, ms: org.mozilla.geckoview.MediaSession) {
-                MediaService.current = ms; MediaService.playing = true
-                MediaService.title = t.title.ifBlank { host(t.url) }; MediaService.site = host(t.url)
+                if (!current()) return
                 askNotifyOnce()
-                MediaService.update(this@MainActivity)
+                MediaService.play(this@MainActivity, s, ms, t)
             }
             override fun onPause(session: GeckoSession, ms: org.mozilla.geckoview.MediaSession) {
-                if (MediaService.current === ms) { MediaService.playing = false; MediaService.update(this@MainActivity) }
+                MediaService.pause(this@MainActivity, ms)
             }
             override fun onStop(session: GeckoSession, ms: org.mozilla.geckoview.MediaSession) {
-                if (MediaService.current === ms) { MediaService.current = null; MediaService.stop(this@MainActivity) }
+                MediaService.stop(this@MainActivity, ms)
             }
             override fun onDeactivated(session: GeckoSession, ms: org.mozilla.geckoview.MediaSession) {
-                if (MediaService.current === ms) { MediaService.current = null; MediaService.stop(this@MainActivity) }
+                MediaService.stop(this@MainActivity, ms)
             }
         }
 
         s.progressDelegate = object : GeckoSession.ProgressDelegate {
             override fun onPageStart(session: GeckoSession, url: String) {
+                if (t.session !== s) return
                 t.blocked.clear(); t.translated = false; t.pageLang = null
                 t.progress = 5; if (t === active) { refreshBar(); setMinimized(false) }
             }
-            override fun onProgressChange(session: GeckoSession, p: Int) { t.progress = p; if (t === active) { refreshBar(); showBuddy(p < 100) } }
+            override fun onProgressChange(session: GeckoSession, p: Int) {
+                if (t.session !== s) return
+                t.progress = p; if (t === active) { refreshBar(); showBuddy(p < 100) }
+            }
             override fun onPageStop(session: GeckoSession, success: Boolean) {
+                if (t.session !== s) return
                 t.progress = 100
                 if (t === active) { refreshBar(); main.postDelayed({ if (t === active && grid == null) capture() }, 900) }
                 if (success && t.url.startsWith("http") && !t.private) {
@@ -1309,6 +1385,7 @@ class MainActivity : Activity() {
                 if (t === active) refreshBar()
             }
             override fun onSessionStateChange(session: GeckoSession, sessionState: GeckoSession.SessionState) {
+                if (t.session !== s) return
                 t.stateJson = sessionState.toString()
                 saveTabsSoon()
             }
@@ -1340,17 +1417,25 @@ class MainActivity : Activity() {
     private fun historySaveSoon() { main.removeCallbacks(historySave); main.postDelayed(historySave, 2000) }
 
     private fun recover(t: Tab) {
-        if (gecko.session === t.session) gecko.releaseSession()
-        t.session = null
-        if (t === active) main.post { select(t) }
+        if (t !in tabs) {
+            if (!t.private && t in normalTabs) closeSession(t)
+            return
+        }
+        closeSession(t)
+        main.post {
+            if (t.session == null) {
+                if (t === active) select(t) else if (t === splitTab) showSplitPane(t, 0)
+            }
+        }
     }
 
-    private fun confirmExternal(uri: String) {
+    private fun confirmExternal(uri: String, stillCurrent: () -> Boolean) {
         val what = Uri.parse(uri).scheme?.let { "a \"$it:\" link" } ?: "a link"
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Open in another app?")
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Open in another app?")
             .setMessage("${host(currentUrl()).ifBlank { "This page" }} wants to open $what outside Connectable.")
-            .setPositiveButton("Open") { _, _ -> openExternal(uri) }
-            .setNegativeButton("Stay here", null).show()
+            .setPositiveButton("Open") { _, _ -> if (stillCurrent()) openExternal(uri) }
+            .setNegativeButton("Stay here", null).create()
+        showPageDialog(dialog)
     }
 
     private fun openExternal(uri: String) {
@@ -1389,8 +1474,7 @@ class MainActivity : Activity() {
 
     private fun backToHome(t: Tab) {
         capture()
-        if (gecko.session === t.session) gecko.releaseSession()
-        t.session?.close(); t.session = null
+        closeSession(t)
         t.url = ""; t.title = ""; t.stateJson = null; t.canGoBack = false
         select(t)
     }
@@ -1470,11 +1554,16 @@ class MainActivity : Activity() {
     private fun closeSheet(animate: Boolean = true) {
         settingsParent = null
         studioRevert?.let { r -> studioRevert = null; r() }
-        popupSession?.let { ps -> popupSession = null; main.postDelayed({ try { ps.close() } catch (_: Throwable) { } }, 200) }
+        popupSession?.let { ps ->
+            popupSession = null
+            if (!privacyMode) main.postDelayed({ runCatching { ps.close() } }, 200)
+            else runCatching { ps.close() }
+        }
         val s = sheet ?: return
         sheet = null
         if (!animate) { root.removeView(s); return }
-        s.animate().alpha(0f).setDuration(160).withEndAction { root.removeView(s) }.start()
+        tabTransitions.add(s)
+        s.animate().alpha(0f).setDuration(160).withEndAction { removeTabTransition(s) }.start()
     }
 
     private fun section(list: LinearLayout, label: String) {
@@ -1539,7 +1628,7 @@ class MainActivity : Activity() {
         main.postDelayed({ finish() }, 450)
         try {
             gecko.capturePixels().accept({ bmp ->
-                if (bmp != null) {
+                if (bmp != null && (!t.private || t in tabs)) {
                     val w = 420
                     val h = (bmp.height * w.toFloat() / bmp.width).toInt().coerceAtLeast(1)
                     val small = android.graphics.Bitmap.createScaledBitmap(bmp, w, h, true)
@@ -1659,7 +1748,12 @@ class MainActivity : Activity() {
                 })
                 card.addView(label)
                 card.setOnClickListener { closeGrid(t) }
-                card.setOnTouchListener(Swipe(card) { closeTab(t, park = true); toast("Parked"); rebuildGrid() })
+                card.setOnTouchListener(Swipe(card) {
+                    if (t in tabs) {
+                        val park = !t.private && t.url.isNotBlank()
+                        closeTab(t, park = park); toast(if (park) "Parked" else "Closed"); rebuildGrid()
+                    }
+                })
                 cardViews[t.id] = frame
                 gridCards[t.id] = card
                 row.addView(card)
@@ -1692,6 +1786,7 @@ class MainActivity : Activity() {
 
         // scroll so the current tab is in view, then zoom out from the page into its card
         overlay.post {
+            if (grid !== overlay) return@post
             val target = active?.let { cardViews[it.id] }
             if (target != null) {
                 val loc = IntArray(2); target.getLocationInWindow(loc)
@@ -1699,7 +1794,7 @@ class MainActivity : Activity() {
                 val y = loc[1] - oloc[1]
                 if (y + target.height > rootH - navInset - dp(90)) scroll.scrollTo(0, y - rootH / 3)
             }
-            overlay.post { zoom(overlay, target, active?.let { thumbOf(it) }, out = true, end = null) }
+            overlay.post { if (grid === overlay) zoom(overlay, target, active?.let { thumbOf(it) }, out = true, end = null) }
         }
     }
 
@@ -1731,6 +1826,7 @@ class MainActivity : Activity() {
         }
         val cardHInFull = card.height / sx
         root.addView(fly, FrameLayout.LayoutParams(rootW.toInt(), fullH.toInt()))
+        tabTransitions.add(fly)
         fun setState(t: Float) { // t = 0 full screen, 1 = card
             val s = 1f + (sx - 1f) * t
             fly.scaleX = s; fly.scaleY = s
@@ -1749,7 +1845,7 @@ class MainActivity : Activity() {
             addUpdateListener { setState(it.animatedValue as Float) }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(a: android.animation.Animator) {
-                    root.removeView(fly); card.alpha = 1f; end?.invoke()
+                    removeTabTransition(fly); card.alpha = 1f; end?.invoke()
                 }
             })
         }
@@ -1786,10 +1882,13 @@ class MainActivity : Activity() {
     }
 
     /** Leaves the tab view, zooming into [t] (or just fading when null). */
-    private fun closeGrid(t: Tab?) {
+    private fun closeGrid(t: Tab?, animate: Boolean = true) {
+        if (t != null && t !in tabs) return
         val g = grid ?: return
         grid = null
-        if (t == null) { g.animate().alpha(0f).setDuration(180).withEndAction { root.removeView(g) }.start(); return }
+        if (!animate) { g.animate().cancel(); root.removeView(g); return }
+        tabTransitions.add(g)
+        if (t == null) { g.animate().alpha(0f).setDuration(180).withEndAction { removeTabTransition(g) }.start(); return }
         // find that tab's card
         var card: View? = null
         val idx = tabs.indexOf(t)
@@ -1801,7 +1900,7 @@ class MainActivity : Activity() {
             card = (row?.getChildAt(idx % maxOf(cols, 1)) as? LinearLayout)?.getChildAt(0)
         }
         if (t !== active) select(t)
-        zoom(g, card, thumbOf(t), out = false) { root.removeView(g) }
+        zoom(g, card, thumbOf(t), out = false) { removeTabTransition(g) }
     }
 
     private fun showBookmarks() {
@@ -1839,14 +1938,14 @@ class MainActivity : Activity() {
     private var padNow = -1
 
     /** This site's own padding if it has one, otherwise your usual. */
-    private fun sitePad(): Int = active?.url?.let { prefs.site("pad", host(it)) }?.takeIf { it >= 0 } ?: prefs.unfoldedPad
+    private fun sitePad(): Int = active?.let { site(it, "pad") }?.takeIf { it >= 0 } ?: prefs.unfoldedPad
 
     /** Puts back what this site remembers: side padding, text size, and paused protection. */
     private fun applySite() {
         applyPagePad()
-        val h = active?.url?.let { host(it) } ?: ""
-        Gecko.pauseUblock(this, h.isNotBlank() && prefs.site("trust", h) == 1)
-        val want = prefs.site("text", h).takeIf { it > 0 } ?: prefs.textSize
+        val t = active
+        Gecko.pauseUblock(this, paused(t))
+        val want = t?.let { site(it, "text") }?.takeIf { it > 0 } ?: prefs.textSize
         val f = want / 100f
         if (runtime.settings.fontSizeFactor != f) runtime.settings.fontSizeFactor = f
     }
@@ -1855,7 +1954,7 @@ class MainActivity : Activity() {
         if (!::padHandle.isInitialized) return
         val w = root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
         val on = w >= dp(560) && !fullscreen
-        if (splitTab != null && (w < dp(560))) { main.post { exitSplit() } }
+        if (w < dp(560)) splitTab?.let { st -> main.post { if (splitTab === st) exitSplit() } }
         val split = splitTab != null && on
         val side = if (on && !split) w * pct / 100 else 0
         padNow = pct
@@ -2016,16 +2115,17 @@ class MainActivity : Activity() {
     }
 
     private fun enterSplit(o: Tab) {
+        if (o !in tabs || o === active) return
         splitTab = o
         o.lastUsed = System.currentTimeMillis()
         applyPagePad()
-        showSplitPane(0)
+        showSplitPane(o, 0)
     }
 
-    private fun showSplitPane(tries: Int) {
-        val st = splitTab ?: return
-        val s = ensureSession(st)
-        if (!s.isOpen || gecko.session === s) { if (tries < 40) main.postDelayed({ showSplitPane(tries + 1) }, 50); return }
+    private fun showSplitPane(st: Tab, tries: Int) {
+        if (st !== splitTab || st === active) return
+        val s = ensureSession(st) ?: return
+        if (!s.isOpen || gecko.session === s) { if (tries < 40) main.postDelayed({ showSplitPane(st, tries + 1) }, 50); return }
         if (gecko2.session !== s) {
             gecko2.releaseSession()
             gecko2.coverUntilFirstPaint(Ui.theme.bg)
@@ -2035,9 +2135,10 @@ class MainActivity : Activity() {
     }
 
     private fun exitSplit() {
-        if (splitTab == null) return
+        if (!::gecko2.isInitialized) return
+        if (splitTab == null && gecko2.session == null) return
         splitTab = null
-        if (::gecko2.isInitialized) gecko2.releaseSession()
+        gecko2.releaseSession()
         applyPagePad()
         trimSessions()
     }
@@ -2092,10 +2193,9 @@ class MainActivity : Activity() {
             }, onSwipe = null))
             val upcoming = Reminders.all(this)
             if (upcoming.isNotEmpty()) {
-                section(list, "COMING UP · SWIPE TO CANCEL")
+                section(list, "REMINDERS · SWIPE TO CANCEL")
                 upcoming.forEach { r ->
-                    val whenText = java.time.Instant.ofEpochMilli(r.at).atZone(java.time.ZoneId.systemDefault()).format(java.time.format.DateTimeFormatter.ofPattern("EEE MMM d · h:mm a"))
-                    list.addView(pageRow(Ui.siteBubble(this, r.url, 32), r.title.ifBlank { host(r.url) }, whenText,
+                    list.addView(pageRow(Ui.siteBubble(this, r.url, 32), r.title.ifBlank { host(r.url) }, reminderTime(r),
                         onClick = { closeSheet(); load(r.url) }, onSwipe = { Reminders.cancel(this, r.id) }))
                 }
             }
@@ -2105,8 +2205,20 @@ class MainActivity : Activity() {
     private fun setReminder(url: String, title: String, at: Long, label: String) {
         if (at <= System.currentTimeMillis()) { toast("Pick a time that hasn't passed"); return }
         Reminders.add(this, url, title, at)
-        prefs.askedNotify = false; askNotifyOnce()
-        closeSheet(); toast("⏰ Reminder set · $label")
+        closeSheet()
+        reminderAfterPrompt = label
+        prefs.askedNotify = false
+        if (!askNotifyOnce()) { reminderAfterPrompt = null; reminderSaved(label) }
+    }
+
+    private fun reminderTime(r: Reminders.Reminder): String {
+        val time = java.time.Instant.ofEpochMilli(r.at).atZone(java.time.ZoneId.systemDefault())
+            .format(java.time.format.DateTimeFormatter.ofPattern("EEE MMM d · h:mm a"))
+        return if (r.missed) "Missed · $time" else time
+    }
+
+    private fun reminderSaved(label: String) {
+        toast(if (Reminders.notificationsOn(this)) "⏰ Reminder set · $label" else "Reminder saved · notifications are off")
     }
 
     // ============================================================ saved for offline
@@ -2134,11 +2246,17 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun askNotifyOnce() {
-        if (prefs.askedNotify) return
+    private var notifyPromptPending = false
+    private var reminderAfterPrompt: String? = null
+
+    private fun askNotifyOnce(): Boolean {
+        if (notifyPromptPending) return true
+        if (prefs.askedNotify || android.os.Build.VERSION.SDK_INT < 33) return false
         prefs.askedNotify = true
-        if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
-            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFY)
+        if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED) return false
+        notifyPromptPending = true
+        requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFY)
+        return true
     }
 
     // ============================================================ swipe down to refresh
@@ -2184,7 +2302,7 @@ class MainActivity : Activity() {
 
     /** What ⋯ opens: the full panel, the thumb arc, or the corner pop-over. */
     private fun showMenu(animate: Boolean = true) {
-        when (prefs.menuStyle) {
+        when (liveMenuStyle) {
             "arc" -> showArcMenu()
             "pop" -> showPopMenu(animate)
             else -> showFullMenu(animate)
@@ -2230,7 +2348,7 @@ class MainActivity : Activity() {
     private var arcHover: View? = null
 
     private fun holdArc(): Boolean {
-        if (prefs.menuStyle != "arc") return false
+        if (liveMenuStyle != "arc") return false
         root.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         showArcMenu()
         arcDragging = true; arcHover = null
@@ -2351,10 +2469,17 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun paused(t: Tab?): Boolean {
-        val h = t?.url?.takeIf { it.isNotBlank() }?.let { host(it) } ?: return false
-        return h.isNotBlank() && prefs.site("trust", h) == 1
+    private fun site(t: Tab, kind: String, h: String = host(t.url)): Int =
+        (if (t.private) t.privateSiteChoices[kind to h] else null) ?: prefs.site(kind, h)
+
+    private fun setSite(t: Tab, kind: String, value: Int, h: String = host(t.url)) {
+        if (t !in tabs || h.isBlank()) return
+        if (t.private) t.privateSiteChoices[kind to h] = value else prefs.setSite(kind, h, value)
     }
+
+    private fun paused(t: Tab?) = t != null && site(t, "trust") == 1
+
+    private fun privateDesktop(t: Tab) = site(t, "desk").let { it == 1 || (it < 0 && prefs.desktopSites) }
 
     /**
      * Everything the menu offers, on one level: nav icons on top, the protection switch,
@@ -2487,6 +2612,8 @@ class MainActivity : Activity() {
     private var extSheet: FrameLayout? = null
 
     private val extensionHost = object : Extensions.Host {
+        override val privateBrowsing get() = privacyMode
+
         override fun confirmInstall(name: String, perms: List<String>, answer: (Boolean) -> Unit) {
             var done = false
             fun reply(ok: Boolean) { if (!done) { done = true; answer(ok) } }
@@ -2501,9 +2628,15 @@ class MainActivity : Activity() {
                 .show()
         }
 
-        override fun openTab(url: String, focus: Boolean): GeckoSession = extensionTab(url, focus)
+        override fun openTab(url: String, focus: Boolean, open: Boolean): GeckoSession? =
+            if (started && !isDestroyed) extensionTab(url, focus, open) else null
 
-        override fun showPopup(ext: WebExtension, session: GeckoSession) = showAddonPopup(ext, session)
+        override fun showPopup(ext: WebExtension, session: GeckoSession, opener: GeckoSession?) {
+            if (!started || isDestroyed || session.settings.usePrivateMode != privacyMode || (opener != null && tabs.none { it.session === opener })) {
+                session.close(); return
+            }
+            showAddonPopup(ext, session)
+        }
 
         override fun changed() {
             if (sheet != null && sheet === extSheet) extRefresh?.invoke()
@@ -2513,16 +2646,18 @@ class MainActivity : Activity() {
     }
 
     /** A new tab whose page the engine (an add-on) loads itself. */
-    private fun extensionTab(url: String, focus: Boolean): GeckoSession {
+    private fun extensionTab(url: String, focus: Boolean, open: Boolean = true): GeckoSession {
         val t = Tab(url)
         t.parentId = active?.id ?: -1
         t.private = privacyMode
-        val s = Gecko.newSession(prefs.desktopSites, t.private, true)
-        attach(t, s)
-        t.session = s
-        s.open(runtime)
+        t.desktop = t.private && privateDesktop(t)
         tabs.add((active?.let { tabs.indexOf(it) + 1 } ?: tabs.size).coerceIn(0, tabs.size), t)
-        if (focus) { closeSheet(); main.post { select(t) } } else { refreshTabPill(); saveTabsSoon() }
+        val s = Gecko.newSession(t.desktop || (!t.private && prefs.desktopSites), t.private, true)
+        t.session = s
+        attach(t, s)
+        if (open) s.open(runtime)
+        if (focus) main.post { if (t in tabs && t.session === s) { closeSheet(); select(t) } }
+        else { refreshTabPill(); saveTabsSoon() }
         return s
     }
 
@@ -2589,8 +2724,8 @@ class MainActivity : Activity() {
             override fun onCloseRequest(session: GeckoSession) { if (popupSession === session) closeSheet() }
         }
         s.navigationDelegate = object : GeckoSession.NavigationDelegate {
-            override fun onNewSession(session: GeckoSession, uri: String): GeckoResult<GeckoSession> =
-                GeckoResult.fromValue(extensionTab(uri, true))
+            override fun onNewSession(session: GeckoSession, uri: String): GeckoResult<GeckoSession>? =
+                if (popupSession === session) GeckoResult.fromValue(extensionTab(uri, true, open = false)) else null
         }
     }
 
@@ -2730,7 +2865,7 @@ class MainActivity : Activity() {
             },
             Cat("pages", "▤", Color.parseColor("#4F8A7E"), "Pages", "dark mode text size reader padding unfolded zoom font") {
                 listOf(when (prefs.darkMode) { "force" -> "Force dark"; "dark" -> "Dark sites"; else -> "Dark off" }, "text ${prefs.textSize}%",
-                    if (siteHost.isNotBlank() && prefs.site("text", siteHost) > 0) "$siteHost ${prefs.site("text", siteHost)}%" else "", "side padding ${prefs.unfoldedPad}%")
+                    if (t != null && siteHost.isNotBlank() && site(t, "text") > 0) "$siteHost ${site(t, "text")}%" else "", "side padding ${prefs.unfoldedPad}%")
                     .filter { it.isNotBlank() }.joinToString(" · ")
             },
             Cat("tabs", "⧉", Color.parseColor("#A0703A"), "Tabs & reminders", "tabs later parked reminders remind offline saved auto park") {
@@ -2789,8 +2924,10 @@ class MainActivity : Activity() {
     private val payWords = Regex("""(checkout|billing|payment|subscribe|upgrade|/cart|/pay\b|/plans?\b|purchase)""", RegexOption.IGNORE_CASE)
 
     private fun setTrusted(t: Tab, on: Boolean) {
+        if (t !in tabs) return
         val h = host(t.url)
-        prefs.setSite("trust", h, if (on) 1 else -1)
+        setSite(t, "trust", if (on) 1 else if (t.private) 0 else -1, h)
+        t.unprotected = on
         closeSheet()
         toast(if (on) "Protection paused on $h · reloading" else "Protection back on for $h")
         restartSession(t)
@@ -2822,7 +2959,7 @@ class MainActivity : Activity() {
         card.addView(txt)
         if (page) {
             val h = host(t!!.url)
-            val paused = prefs.site("trust", h) == 1
+            val paused = paused(t)
             card.addView(Ui.text(this, if (paused) "Resume" else "Pause here", 13f, bold = true).apply {
                 background = if (paused) Ui.selectedChip(this@MainActivity) else Ui.chip(this@MainActivity)
                 setPadding(dp(12), dp(8), dp(12), dp(8))
@@ -2898,10 +3035,10 @@ class MainActivity : Activity() {
                         prefs.textSize = it.toInt(); applySite(); again()
                     })
                     val siteHost = t?.url?.let { host(it) } ?: ""
-                    if (siteHost.isNotBlank()) {
+                    if (t != null && siteHost.isNotBlank()) {
                         section(list, "TEXT SIZE · ${siteHost.uppercase()} ONLY")
-                        list.addView(chips(listOf("-1" to "Same as usual", "85" to "Small", "100" to "Normal", "115" to "Large", "130" to "Larger", "150" to "Huge"), prefs.site("text", siteHost).toString()) {
-                            prefs.setSite("text", siteHost, it.toInt()); applySite(); again()
+                        list.addView(chips(listOf("-1" to "Same as usual", "85" to "Small", "100" to "Normal", "115" to "Large", "130" to "Larger", "150" to "Huge"), site(t, "text", siteHost).toString()) {
+                            setSite(t, "text", it.toInt(), siteHost); applySite(); again()
                         })
                     }
                     section(list, "SIDE PADDING WHEN UNFOLDED")
@@ -2922,8 +3059,7 @@ class MainActivity : Activity() {
                     section(list, if (ups.isEmpty()) "REMINDERS" else "REMINDERS · SWIPE TO CANCEL")
                     if (ups.isEmpty()) list.addView(Ui.text(this, "None set. On a page, tap ⋯ › ⏰ Remind me.", 13f, color = Ui.SOFT).apply { setPadding(dp(14), 0, dp(14), dp(8)) })
                     ups.forEach { r ->
-                        val whenText = java.time.Instant.ofEpochMilli(r.at).atZone(java.time.ZoneId.systemDefault()).format(java.time.format.DateTimeFormatter.ofPattern("EEE MMM d · h:mm a"))
-                        list.addView(pageRow(Ui.siteBubble(this, r.url, 32), r.title.ifBlank { host(r.url) }, whenText,
+                        list.addView(pageRow(Ui.siteBubble(this, r.url, 32), r.title.ifBlank { host(r.url) }, reminderTime(r),
                             onClick = { closeSheet(); load(r.url) }, onSwipe = { Reminders.cancel(this, r.id) }))
                     }
                 }
@@ -3024,6 +3160,10 @@ class MainActivity : Activity() {
 
     private var stTheme: Theme? = null
     private var stStyle: Style? = null
+    private var stMenuStyle: String? = null
+    private var stHomeBg: String? = null
+    private val liveMenuStyle get() = stMenuStyle ?: prefs.menuStyle
+    private val liveHomeBg get() = stHomeBg ?: prefs.homeBg
     private var stTab = "themes"
     private var stMood = "all"
     private var stImport = ""
@@ -3048,6 +3188,7 @@ class MainActivity : Activity() {
     private fun reskin() { skin(); refreshBar(); refreshTabPill(); refreshHome() }
 
     private fun openLook(tab: String = "themes", animate: Boolean = true) {
+        closeSheet(animate = false)
         stTheme = null; stStyle = null; stTab = tab; stRailX = -1
         showStudio(animate)
     }
@@ -3059,17 +3200,19 @@ class MainActivity : Activity() {
         val th = stTheme!!
         val st = stStyle!!
         if (Ui.theme != th || Ui.style != st) { Ui.theme = th; Ui.style = st; reskin() }
-        val changed = th.id != prefs.themeId || st != prefs.style || (th.custom && Themes.custom.none { it == th })
+        val changed = th.id != prefs.themeId || st != prefs.style || (th.custom && Themes.custom.none { it == th }) ||
+            liveMenuStyle != prefs.menuStyle || liveHomeBg != prefs.homeBg
         val action: Pair<String, () -> Unit> = when {
             stTab == "make" -> "Save" to { saveMade() }
             changed -> "Keep it" to { keepStaged() }
             else -> "Done" to { closeSheet() }
         }
         val undo: Pair<String, () -> Unit>? = if (changed) "Undo" to {
-            stTheme = savedTheme(); stStyle = prefs.style
+            revertStudio()
             if (stTab == "make") stTab = "themes"
             showStudio(false)
         } else null
+        val revert = studioRevert ?: { revertStudio() }
         studioRevert = null
         showSheet("Look", action, animate, secondary = undo, accentAction = stTab == "make" || changed) { list ->
             list.addView(segmented(listOf("themes" to "Themes", "make" to "Make", "shape" to "Shape", "share" to "Share"), stTab) {
@@ -3082,13 +3225,16 @@ class MainActivity : Activity() {
                 else -> lookThemes(list)
             }
         }
-        studioRevert = { revertStudio() }
+        studioRevert = revert
     }
 
     private fun revertStudio() {
+        val bgChanged = liveHomeBg != prefs.homeBg
         stTheme = null; stStyle = null
+        stMenuStyle = null; stHomeBg = null
         val t = savedTheme(); val s = prefs.style
         if (Ui.theme != t || Ui.style != s) { Ui.theme = t; Ui.style = s; reskin() }
+        if (bgChanged) refreshHomeBackground()
     }
 
     private fun keepStaged() {
@@ -3096,6 +3242,9 @@ class MainActivity : Activity() {
         if (th.custom && Themes.custom.none { it == th }) saveCustom(th)
         prefs.themeId = th.id
         stStyle?.let { prefs.style = it }
+        stMenuStyle?.let { prefs.menuStyle = it }
+        stHomeBg?.let { prefs.homeBg = it }
+        stMenuStyle = null; stHomeBg = null
         Ui.theme = Themes.byId(th.id); Ui.style = prefs.style
         stTheme = Ui.theme; stStyle = Ui.style
         reskin()
@@ -3441,7 +3590,7 @@ class MainActivity : Activity() {
     private fun lookShape(list: LinearLayout, st: Style) {
         val acc = Ui.ACCENT; val ink = 0xFFF4F1EC.toInt()
         section(list, "WHAT ⋯ OPENS")
-        fun menuTile(id: String, label: String, art: View) = lookTile(prefs.menuStyle == id, 96, art, label) { prefs.menuStyle = id; showStudio(false) }
+        fun menuTile(id: String, label: String, art: View) = lookTile(liveMenuStyle == id, 96, art, label) { stMenuStyle = id; showStudio(false) }
         tileRow(list, listOf(
             menuTile("arc", "Thumb arc", sketch(56, 44) { cv, p ->
                 Sketch.fill(p, acc); cv.drawCircle(28f, 38f, 5f, p)
@@ -3516,9 +3665,9 @@ class MainActivity : Activity() {
 
         section(list, "HOME BACKGROUND")
         val th = Ui.theme
-        fun homeTile(id: String, label: String, art: View) = lookTile(prefs.homeBg == id, 72, art, label) {
+        fun homeTile(id: String, label: String, art: View) = lookTile(liveHomeBg == id, 72, art, label) {
             if (id == "photos" && bgPhotos().isEmpty()) pickBackgroundPhotos()
-            else { prefs.homeBg = id; applyHomeBackground(); if (homeWrap.visibility == View.VISIBLE) nextBackground(false); showStudio(false) }
+            else { stHomeBg = id; refreshHomeBackground(); showStudio(false) }
         }
         tileRow(list, listOf(
             homeTile("glow", "Theme glow", sketch(34, 22, 34f, 22f) { cv, p ->
@@ -3535,16 +3684,17 @@ class MainActivity : Activity() {
                 Sketch.stroke(p, 0x40FFFFFF, 1f); cv.drawRoundRect(0.5f, 0.5f, 33.5f, 21.5f, 6f, 6f, p)
             }),
         ))
-        if (prefs.homeBg == "photos") {
+        if (liveHomeBg == "photos") {
             val n = bgPhotos().size
             list.addView(chips(listOf("15" to "Every 15s", "60" to "Every minute", "300" to "Every 5 min", "0" to "Each visit"), prefs.bgInterval.toString()) {
                 prefs.bgInterval = it.toInt(); scheduleBg(); showStudio(false)
             })
             list.addView(chips(listOf("manage" to "Adjust photos ($n)", "add" to "Add more", "clear" to "Remove all"), "") {
                 when (it) {
-                    "manage" -> showPhotoManager()
+                    // opening the photo manager closes this sheet, so keep the background you just picked
+                    "manage" -> { stHomeBg?.let { v -> prefs.homeBg = v }; stHomeBg = null; showPhotoManager() }
                     "add" -> pickBackgroundPhotos()
-                    else -> { bgPhotos().forEach { f -> f.delete() }; prefs.homeBg = "glow"; applyHomeBackground(); showStudio(false) }
+                    else -> { bgPhotos().forEach { f -> f.delete() }; stHomeBg = "glow"; refreshHomeBackground(); showStudio(false) }
                 }
             })
         }
@@ -3673,6 +3823,11 @@ class MainActivity : Activity() {
     private val bgDir get() = File(filesDir, "home_bg").apply { mkdirs() }
     private fun bgPhotos() = (bgDir.listFiles()?.filter { it.name.endsWith(".jpg") } ?: emptyList()).sortedBy { it.name }
 
+    private fun refreshHomeBackground() {
+        if (homeWrap.visibility == View.VISIBLE) nextBackground(false) else applyHomeBackground()
+        scheduleBg()
+    }
+
     private fun applyHomeBackground() {
         if (!::homeWrap.isInitialized) return
         val th = Ui.theme
@@ -3693,11 +3848,12 @@ class MainActivity : Activity() {
         }
         homeBgA.scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
         homeBgA.setPadding(0, 0, 0, 0); homeBgA.imageAlpha = 255
-        val photos = prefs.homeBg == "photos" && bgPhotos().isNotEmpty()
+        val photos = liveHomeBg == "photos" && bgPhotos().isNotEmpty()
         if (!photos) {
+            homeBgA.animate().cancel(); homeBgB.animate().cancel()
             homeBgA.setImageDrawable(null); homeBgB.setImageDrawable(null); homeBgB.alpha = 0f
-            homeBgA.scaleX = 1f; homeBgA.scaleY = 1f
-            homeBgA.background = if (prefs.homeBg == "plain") null else glowDrawable(th)
+            homeBgA.alpha = 1f; homeBgA.scaleX = 1f; homeBgA.scaleY = 1f
+            homeBgA.background = if (liveHomeBg == "plain") null else glowDrawable(th)
         } else homeBgA.background = null
         // hero themes move behind the home screen (not over your own photos)
         if (::homeFx.isInitialized) homeFx.kind = if (photos) "" else th.effect
@@ -3722,7 +3878,7 @@ class MainActivity : Activity() {
     private fun scheduleBg() {
         main.removeCallbacks(bgTick)
         val secs = prefs.bgInterval
-        if (secs > 0 && !privacyMode && prefs.homeBg == "photos" && bgPhotos().size > 1 && homeWrap.visibility == View.VISIBLE)
+        if (secs > 0 && !privacyMode && liveHomeBg == "photos" && bgPhotos().size > 1 && homeWrap.visibility == View.VISIBLE)
             main.postDelayed(bgTick, secs * 1000L)
     }
 
@@ -3730,7 +3886,7 @@ class MainActivity : Activity() {
     private fun nextBackground(animate: Boolean) {
         applyHomeBackground()
         val photos = bgPhotos()
-        if (privacyMode || prefs.homeBg != "photos" || photos.isEmpty()) return
+        if (privacyMode || liveHomeBg != "photos" || photos.isEmpty()) return
         bgIndex = (bgIndex + 1) % photos.size
         val file = photos[bgIndex]
         Thread {
@@ -3739,7 +3895,7 @@ class MainActivity : Activity() {
                 android.graphics.BitmapFactory.decodeFile(file.path, o)?.also { it.prepareToDraw() }
             } catch (_: Throwable) { null }
             main.post {
-                if (bmp == null) return@post
+                if (bmp == null || privacyMode || liveHomeBg != "photos" || !file.exists()) return@post
                 val (front, back) = if (homeBgB.alpha > 0.5f) homeBgB to homeBgA else homeBgA to homeBgB
                 back.setImageBitmap(bmp)
                 fitPhoto(back, bmp, photoFocus(file.name))
@@ -3830,16 +3986,19 @@ class MainActivity : Activity() {
         }
     }
 
+    private var photoPickStudio: (() -> Unit)? = null
+
     private fun pickBackgroundPhotos() {
+        photoPickStudio = studioRevert
         val max = try { minOf(40, MediaStore.getPickImagesMaxLimit()) } catch (_: Throwable) { 40 }
         val i = Intent(MediaStore.ACTION_PICK_IMAGES).setType("image/*").putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, max)
         try { startActivityForResult(i, REQ_BG) } catch (_: Exception) {
             try { startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).setType("image/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), REQ_BG) }
-            catch (_: Exception) { toast("No photo picker found") }
+            catch (_: Exception) { photoPickStudio = null; toast("No photo picker found") }
         }
     }
 
-    private fun savePickedPhotos(data: Intent) {
+    private fun savePickedPhotos(data: Intent, studio: (() -> Unit)?) {
         val uris = ArrayList<Uri>()
         data.clipData?.let { cd -> for (k in 0 until cd.itemCount) uris += cd.getItemAt(k).uri }
         data.data?.let { if (uris.isEmpty()) uris += it }
@@ -3874,10 +4033,13 @@ class MainActivity : Activity() {
                 } catch (_: Exception) { }
             }
             main.post {
-                prefs.homeBg = "photos"
-                toast("Added $n photo${if (n == 1) "" else "s"} to your home screen")
-                if (homeWrap.visibility == View.VISIBLE) nextBackground(animate = true) else applyHomeBackground()
-                if (studioRevert != null) showStudio(false)
+                if (n == 0) { toast("Couldn't add photos"); return@post }
+                toast("Added $n photo${if (n == 1) "" else "s"}")
+                if (studio == null) {
+                    prefs.homeBg = "photos"; refreshHomeBackground()
+                } else if (studioRevert === studio) {
+                    stHomeBg = "photos"; refreshHomeBackground(); showStudio(false)
+                }
             }
         }.start()
     }
@@ -4581,18 +4743,23 @@ class MainActivity : Activity() {
     }
 
     /** Reopens the tab's page in a fresh session (new desktop or protection setting). */
-    private fun restartSession(t: Tab) {
-        t.session?.let { s -> if (gecko.session === s) gecko.releaseSession(); s.close() }
-        t.session = null; t.stateJson = null
-        select(t)
+    private fun restartSession(t: Tab, inPlace: Boolean = false) {
+        if (t !in tabs) return
+        closeSession(t)
+        t.stateJson = null
+        when {
+            !inPlace -> select(t)
+            t === active -> { ensureSession(t); refreshBar(); applySite(); saveTabsSoon() }
+            t === splitTab -> showSplitPane(t, 0)
+            else -> ensureSession(t)
+        }
     }
 
     private fun toggleDesktop(t: Tab) {
+        if (t !in tabs) return
         t.desktop = !t.desktop
-        prefs.setSite("desk", host(t.url), if (t.desktop) 1 else -1)
-        t.session?.let { s -> if (gecko.session === s) gecko.releaseSession(); s.close() }
-        t.session = null; t.stateJson = null
-        select(t)
+        setSite(t, "desk", if (t.desktop) 1 else if (t.private) 0 else -1)
+        restartSession(t)
     }
 
     private fun showContextMenu(t: Tab, el: GeckoSession.ContentDelegate.ContextElement) {
@@ -4615,10 +4782,10 @@ class MainActivity : Activity() {
         val title = link ?: src ?: ""
         val d = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle(title.take(120))
-            .setItems(items.map { it.first }.toTypedArray()) { _, i -> items[i].second() }
+            .setItems(items.map { it.first }.toTypedArray()) { _, i -> if (t in tabs) items[i].second() }
             .create()
         d.window?.setBackgroundDrawable(Ui.glass(this, 26f, 0xF2))
-        d.show()
+        showPageDialog(d)
     }
 
 

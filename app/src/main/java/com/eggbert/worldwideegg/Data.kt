@@ -192,7 +192,7 @@ fun toUrl(input: String, prefs: Prefs): String {
     val t = input.trim()
     if (t.isEmpty()) return ""
     if (Regex("""^[a-zA-Z][a-zA-Z0-9+.-]*://""").containsMatchIn(t) || t.startsWith("about:")) return t
-    if (!t.contains(' ') && Regex("""^[^\s/]+\.[a-zA-Z]{2,}(:\d+)?(/.*)?$""").matches(t)) return "https://$t"
-    if (!t.contains(' ') && Regex("""^localhost(:\d+)?(/.*)?$|^\d{1,3}(\.\d{1,3}){3}(:\d+)?(/.*)?$""").matches(t)) return "http://$t"
+    if (Regex("""^(?:[\p{L}\p{N}_\-]+\.)+(?:\p{L}{2,}|xn--[a-zA-Z0-9\-]+)(:\d+)?([/?#]\S*)?$""").matches(t)) return "https://$t"
+    if (Regex("""^(?:localhost|\d{1,3}(?:\.\d{1,3}){3}|\[[a-f0-9:.]*:[a-f0-9:.]+\])(:\d+)?([/?#]\S*)?$""", RegexOption.IGNORE_CASE).matches(t)) return "http://$t"
     return prefs.searchUrl(t)
 }

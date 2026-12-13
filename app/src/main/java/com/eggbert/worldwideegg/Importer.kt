@@ -3,6 +3,7 @@ package com.eggbert.worldwideegg
 import android.content.Context
 import android.net.Uri
 import org.json.JSONObject
+import org.jsoup.Jsoup
 
 /** Imports bookmarks (Chrome/Edge/Firefox HTML export) and history (Google Takeout JSON or CSV). */
 object Importer {
@@ -11,25 +12,23 @@ object Importer {
 
     fun import(c: Context, uri: Uri, bookmarks: PageList, history: PageList): Result {
         val text = c.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: return Result(0, 0)
-        val trimmed = text.trimStart()
+        val trimmed = text.removePrefix("\uFEFF").trimStart()
         return when {
             trimmed.startsWith("{") -> Result(0, takeout(trimmed, history))
-            trimmed.contains("<DT><A", ignoreCase = true) || trimmed.contains("NETSCAPE-Bookmark", true) ->
+            trimmed.startsWith("<") ->
                 Result(html(text, bookmarks), 0)
             else -> Result(0, csv(text, history))
         }
     }
 
     private fun html(text: String, bookmarks: PageList): Int {
-        val rx = Regex("""<A\s+[^>]*HREF="([^"]+)"[^>]*?(?:ADD_DATE="(\d+)")?[^>]*>(.*?)</A>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
         var n = 0
         val existing = bookmarks.items.map { it.url }.toHashSet()
-        for (m in rx.findAll(text)) {
-            val url = m.groupValues[1]
-            if (!url.startsWith("http") || url in existing) continue
-            val secs = m.groupValues[2].toLongOrNull() ?: 0L
-            val title = unescape(m.groupValues[3])
-            bookmarks.items.add(Page(url, title, if (secs > 0) secs * 1000 else System.currentTimeMillis()))
+        for (link in Jsoup.parse(text).select("a[href]")) {
+            val url = link.attr("href").trim()
+            if ((!url.startsWith("http://", true) && !url.startsWith("https://", true)) || url in existing) continue
+            val secs = link.attr("add_date").toLongOrNull() ?: 0L
+            bookmarks.items.add(Page(url, link.text(), if (secs in 1L..(Long.MAX_VALUE / 1000)) secs * 1000 else System.currentTimeMillis()))
             existing += url; n++
         }
         bookmarks.save()
@@ -99,7 +98,4 @@ object Importer {
         out += sb.toString()
         return out
     }
-
-    private fun unescape(s: String) = s.replace(Regex("<[^>]+>"), "").replace("&amp;", "&").replace("&lt;", "<")
-        .replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").trim()
 }

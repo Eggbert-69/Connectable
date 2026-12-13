@@ -54,6 +54,7 @@ val geckoviewVersion: String by lazy { (findProperty("geckoviewVersion") as Stri
 dependencies {
     implementation("org.mozilla.geckoview:geckoview:$geckoviewVersion")
     implementation("org.jsoup:jsoup:1.18.3")
+    testImplementation("junit:junit:4.13.2")
 }
 
 // Prints the resolved GeckoView version and dumps its public API (used for diagnostics in CI)

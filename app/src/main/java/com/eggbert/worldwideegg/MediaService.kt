@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.IBinder
 import android.os.PowerManager
+import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.MediaSession
 
 /**
@@ -22,11 +23,12 @@ class MediaService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val page = current ?: run { stopSelf(); return START_NOT_STICKY }
         when (intent?.action) {
-            ACT_TOGGLE -> { current?.let { if (playing) it.pause() else it.play() } }
-            ACT_STOP -> { current?.pause(); stopSelf(); return START_NOT_STICKY }
+            ACT_TOGGLE -> if (playing) page.media.pause() else page.media.play()
+            ACT_STOP -> { current = null; page.media.pause(); stopSelf(); return START_NOT_STICKY }
         }
-        val n = build(this)
+        val n = build(this, page)
         try {
             startForeground(ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
         } catch (_: Exception) { stopSelf(); return START_NOT_STICKY }
@@ -34,12 +36,13 @@ class MediaService : Service() {
             wake = getSystemService(PowerManager::class.java)
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Connectable:media").apply { setReferenceCounted(false) }
         }
-        if (playing) wake?.acquire(3 * 60 * 60 * 1000L) else wake?.release()
+        if (playing) wake?.acquire(3 * 60 * 60 * 1000L) else wake?.takeIf { it.isHeld }?.release()
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
-        wake?.release()
+        wake?.takeIf { it.isHeld }?.release()
+        stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
 
@@ -49,23 +52,37 @@ class MediaService : Service() {
         private const val ACT_TOGGLE = "com.eggbert.worldwideegg.MEDIA_TOGGLE"
         private const val ACT_STOP = "com.eggbert.worldwideegg.MEDIA_STOP"
 
-        /** The page that's playing right now. */
-        @Volatile var current: MediaSession? = null
-        @Volatile var playing = false
-        @Volatile var title = ""
-        @Volatile var site = ""
+        private data class Page(val session: GeckoSession, val media: MediaSession, val title: String, val site: String)
+        private var current: Page? = null
+        private var playing = false
 
-        fun update(c: Context) {
+        fun play(c: Context, s: GeckoSession, ms: MediaSession, t: Tab) {
+            current = if (t.private) Page(s, ms, "Private media", "")
+                else Page(s, ms, t.title.ifBlank { host(t.url) }, host(t.url))
+            playing = true
+            update(c)
+        }
+
+        fun pause(c: Context, ms: MediaSession) {
+            if (current?.media !== ms) return
+            playing = false; update(c)
+        }
+
+        fun stop(c: Context, ms: MediaSession) { if (current?.media === ms) stop(c) }
+        fun close(c: Context, s: GeckoSession) { if (current?.session === s) stop(c) }
+
+        private fun update(c: Context) {
             val i = Intent(c, MediaService::class.java)
             try { c.startForegroundService(i) } catch (_: Exception) { }
         }
 
-        fun stop(c: Context) {
+        private fun stop(c: Context) {
+            current = null
             playing = false
             c.stopService(Intent(c, MediaService::class.java))
         }
 
-        private fun build(c: Context): Notification {
+        private fun build(c: Context, page: Page): Notification {
             val nm = c.getSystemService(NotificationManager::class.java)
             if (nm.getNotificationChannel(CHANNEL) == null) {
                 nm.createNotificationChannel(NotificationChannel(CHANNEL, "Playing in the background", NotificationManager.IMPORTANCE_LOW).apply {
@@ -80,8 +97,8 @@ class MediaService : Service() {
             val icon = android.graphics.drawable.Icon.createWithResource(c, R.drawable.ic_mono)
             return Notification.Builder(c, CHANNEL)
                 .setSmallIcon(R.drawable.ic_mono)
-                .setContentTitle(title.ifBlank { "Playing" })
-                .setContentText(if (playing) "Playing · $site" else "Paused · $site")
+                .setContentTitle(page.title.ifBlank { "Playing" })
+                .setContentText((if (playing) "Playing" else "Paused") + if (page.site.isBlank()) "" else " · ${page.site}")
                 .setContentIntent(open)
                 .setOngoing(playing)
                 .setOnlyAlertOnce(true)

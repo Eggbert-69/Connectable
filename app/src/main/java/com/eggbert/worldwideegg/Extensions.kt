@@ -25,12 +25,13 @@ object Extensions {
 
     /** What the add-ons need from the screen. MainActivity fills this in. */
     interface Host {
+        val privateBrowsing: Boolean
         /** Asks before adding an add-on. Call [answer] with true to add it. */
         fun confirmInstall(name: String, perms: List<String>, answer: (Boolean) -> Unit)
         /** An add-on wants a tab (for example its welcome or settings page). Returns the session to load it in. */
-        fun openTab(url: String, focus: Boolean): GeckoSession
+        fun openTab(url: String, focus: Boolean, open: Boolean = true): GeckoSession?
         /** An add-on's popup should show (its button was tapped). */
-        fun showPopup(ext: WebExtension, session: GeckoSession)
+        fun showPopup(ext: WebExtension, session: GeckoSession, opener: GeckoSession?)
         /** The list of add-ons changed (added, removed, turned on or off). */
         fun changed()
         fun toast(s: String)
@@ -232,8 +233,8 @@ object Extensions {
             s.webExtensionController.setActionDelegate(e, object : WebExtension.ActionDelegate {
                 override fun onBrowserAction(extension: WebExtension, session: GeckoSession?, action: WebExtension.Action) { tabAction(s, extension, action) }
                 override fun onPageAction(extension: WebExtension, session: GeckoSession?, action: WebExtension.Action) { tabAction(s, extension, action) }
-                override fun onTogglePopup(extension: WebExtension, action: WebExtension.Action) = popup(extension)
-                override fun onOpenPopup(extension: WebExtension, action: WebExtension.Action) = popup(extension)
+                override fun onTogglePopup(extension: WebExtension, action: WebExtension.Action) = popup(extension, s)
+                override fun onOpenPopup(extension: WebExtension, action: WebExtension.Action) = popup(extension, s)
             })
         } catch (t: Throwable) { Log.w("Connectable", "hook tab ${e.id}", t) }
     }
@@ -258,21 +259,24 @@ object Extensions {
     }
 
     /** Makes the page the add-on's popup draws into, and shows it. */
-    private fun popup(e: WebExtension): GeckoResult<GeckoSession>? {
+    private fun popup(e: WebExtension, opener: GeckoSession? = null): GeckoResult<GeckoSession>? {
         val r = rt ?: return null
         val h = host ?: return null
-        val s = GeckoSession()
+        if (opener != null && !opener.isOpen) return null
+        val private = opener?.settings?.usePrivateMode ?: h.privateBrowsing
+        val s = if (private) Gecko.newSession(false, private = true) else GeckoSession()
         s.open(r)
-        main.post { h.showPopup(e, s) }
+        main.post { h.showPopup(e, s, opener) }
         return GeckoResult.fromValue(s)
     }
 
     private val tabs = object : WebExtension.TabDelegate {
         override fun onNewTab(source: WebExtension, createDetails: WebExtension.CreateTabDetails): GeckoResult<GeckoSession>? {
             val h = host ?: return null
-            val out = GeckoResult<GeckoSession>()
-            main.post { out.complete(h.openTab(createDetails.url ?: "", createDetails.active != false)) }
-            return out
+            if (createDetails.cookieStoreId == "firefox-private" && !h.privateBrowsing) return null
+            // the engine opens this session itself and refuses one that's already open
+            val session = h.openTab(createDetails.url ?: "", createDetails.active != false, open = false) ?: return null
+            return GeckoResult.fromValue(session)
         }
 
         override fun onOpenOptionsPage(source: WebExtension) {

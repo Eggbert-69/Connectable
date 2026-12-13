@@ -106,10 +106,11 @@ class GlanceWidget : AppWidgetProvider() {
                 val tap = claude?.let { PendingIntent.getActivity(c, id * 100 + 41, it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT) } ?: open
                 rows += ListWidget.Row(d.title.ifBlank { "Claude Duet" }, d.text, null, tap)
             }
-            Reminders.all(c).firstOrNull()?.let { r ->
+            val reminders = Reminders.all(c)
+            (reminders.firstOrNull { !it.missed } ?: reminders.firstOrNull())?.let { r ->
                 val whenText = java.time.Instant.ofEpochMilli(r.at).atZone(java.time.ZoneId.systemDefault())
                     .format(java.time.format.DateTimeFormatter.ofPattern("EEE h:mm a"))
-                rows += ListWidget.Row("Reminder · " + r.title.ifBlank { host(r.url) }, whenText, r.url,
+                rows += ListWidget.Row("Reminder · " + r.title.ifBlank { host(r.url) }, if (r.missed) "Missed · $whenText" else whenText, r.url,
                     ListWidget.activity(c, id * 100 + 42, Intent(Intent.ACTION_VIEW, Uri.parse(r.url))))
             }
             val later = PageList(c, "parked", 2000).items
