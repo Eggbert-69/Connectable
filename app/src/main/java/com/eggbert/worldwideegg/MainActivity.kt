@@ -2841,7 +2841,7 @@ class MainActivity : Activity() {
         val f = bookmarkFolder
         val loose = bookmarks.items.count { it.folder.isBlank() }
         val picks = if (folders.isEmpty()) null else chips(
-            listOf("all" to "All ${bookmarks.items.size}") + folders.map { n -> "f:$n" to "📁 $n ${bookmarks.items.count { it.folder == n }}" } + (if (loose > 0) listOf("none" to "No folder $loose") else emptyList()),
+            listOf("all" to "All ${bookmarks.items.size}") + folders.sortedBy { it != f }.map { n -> "f:$n" to "📁 $n ${bookmarks.items.count { it.folder == n }}" } + (if (loose > 0) listOf("none" to "No folder $loose") else emptyList()),
             when (f) { null -> "all"; "" -> "none"; else -> "f:$f" }) { id -> bookmarkFolder = when (id) { "all" -> null; "none" -> ""; else -> id.substring(2) }; showBookmarks(false) }
         sheetAnimate = animate
         showPages(if (f.isNullOrEmpty()) "Bookmarks" else f, bookmarks,
@@ -3267,7 +3267,7 @@ class MainActivity : Activity() {
         askNotifyOnce()
         showSheet("Downloads", animate = animate, action = "All files" to {
             try { startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Exception) { toast("No files app found") }
-        }, secondary = if (Downloads.items.any { it.state != Downloads.State.RUNNING }) "Clear list" to { Downloads.forgetAll() } else null) { list ->
+        }, secondary = if (Downloads.items.any { it.state != Downloads.State.RUNNING }) "Clear list" to { Downloads.forgetAll(); showDownloads(false) } else null) { list ->
             downloadList = list; fillDownloads(list)
         }
     }
@@ -4198,8 +4198,8 @@ class MainActivity : Activity() {
                     list.addView(chips(listOf("on" to "Offer to remember", "off" to "Don't ask"), if (prefs.rememberLogins) "on" else "off") { prefs.rememberLogins = it == "on"; again() })
                     list.addView(settingsRow("🔑", Color.parseColor("#7A5AA0"), "Your sign-ins", if (Logins.count == 0) "None yet" else "${Logins.count} saved, locked on this phone") { showLogins() })
                     list.addView(settingsRow("⇩", Color.parseColor("#5B6FA8"), "Bring them in from Bitwarden or Edge", "From an exported CSV file") { closeSheet(); pickImport() })
-                    section(list, "ASK FOR MY FINGERPRINT")
-                    list.addView(chips(listOf("always" to "Every time", "15" to "Once every 15 minutes", "never" to "Never"), prefs.loginLock) {
+                    section(list, "ASK FOR MY FINGERPRINT WHEN FILLING")
+                    list.addView(chips(listOf("always" to "Every time", "15" to "Every 15 min", "never" to "Never"), prefs.loginLock) {
                         // turning the lock down needs the lock itself
                         if (it != "always" && prefs.loginLock != it) askOwner("Change the lock", "For your remembered sign-ins") { prefs.loginLock = it; Logins.lock(); again() } else { prefs.loginLock = it; Logins.lock(); again() }
                     })
