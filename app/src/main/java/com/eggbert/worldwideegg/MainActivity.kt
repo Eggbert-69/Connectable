@@ -38,6 +38,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import android.provider.MediaStore
+import android.view.WindowInsetsAnimation
 import android.window.OnBackInvokedDispatcher
 import org.json.JSONArray
 import org.json.JSONObject
@@ -63,7 +64,9 @@ class MainActivity : Activity() {
         const val REQ_NOTIFY = 17
         const val REQ_XPI = 18
         const val REQ_THEME_PHOTO = 19
-        private const val MAX_LIVE_SESSIONS = 6
+        /** Heights of the bar and its small version, in dp. */
+        private const val BAR_H = 54
+        private const val MINI_H = 34
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -88,8 +91,10 @@ class MainActivity : Activity() {
     private lateinit var root: FrameLayout
     private lateinit var gecko: GeckoView
     private lateinit var progress: View
-    private lateinit var tabPill: LinearLayout
-    private lateinit var barHolder: FrameLayout
+    private lateinit var barHolder: BarFrame
+    private lateinit var miniHolder: BarFrame
+    private lateinit var tabsBtn: FrameLayout
+    private lateinit var tabsNum: TextView
     private lateinit var barFull: LinearLayout
     private lateinit var barMini: TextView
     private lateinit var engineChip: TextView
@@ -97,6 +102,7 @@ class MainActivity : Activity() {
     private lateinit var starBtn: TextView
     private lateinit var shieldBtn: TextView
     private lateinit var menuBtn: TextView
+    private lateinit var clearBtn: TextView
     private lateinit var suggestScroll: CappedScroll
     private lateinit var suggestList: LinearLayout
     private var sheet: FrameLayout? = null
@@ -129,6 +135,16 @@ class MainActivity : Activity() {
     // ============================================================ lifecycle
 
     private var started = false
+    private var homeTouch = false
+
+    /** Is this point on the bar, in whichever size it's showing? */
+    private fun onBar(x: Float, y: Float): Boolean = over(if (minimized) miniHolder else barHolder, x, y)
+
+    private fun over(v: View, x: Float, y: Float): Boolean {
+        if (!v.isShown) return false
+        val r = android.graphics.Rect()
+        return v.getGlobalVisibleRect(r) && r.contains(x.toInt(), y.toInt())
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -159,8 +175,9 @@ class MainActivity : Activity() {
     private fun start() {
         prefs = Prefs(this)
         bookmarks = PageList(this, "bookmarks", 5000)
-        history = PageList(this, "history", 20000)
+        history = PageList(this, "history", 20000) { if (started) refreshHome() }
         parked = PageList(this, "parked", 2000)
+        SiteIcons.init(this)
         runtime = Gecko.runtime(this)
         Extensions.host = extensionHost
         prompts = Prompts(this)
@@ -176,18 +193,35 @@ class MainActivity : Activity() {
             if (tabs.isEmpty()) newTab("", select = true) else select(active ?: tabs.first())
         }
         main.postDelayed({ Gecko.syncAdBlock(this) }, 1500)
+        Downloads.onSaved = { name, open -> if (isResumedNow) snack("Saved $name", "Open" to { try { startActivity(open) } catch (_: Exception) { toast("No app on your phone opens this kind of file") } }, 8000) else toast("Saved $name to Downloads") }
+        Autofill.onColor = { s, c -> tabs.firstOrNull { it.session === s }?.let { t -> t.topColor = c; if (t === active) paintTop() } }
         Autofill.onFocus = { s, kind -> if (kind != null) autofillFocus(s) else autofillBlur(s) }
 
         onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT) { handleBack() }
         started = true
+        val mem = android.app.ActivityManager.MemoryInfo().also { getSystemService(android.app.ActivityManager::class.java).getMemoryInfo(it) }
+        maxLive = when { mem.totalMem > 10_500_000_000L -> 16; mem.totalMem > 7_000_000_000L -> 10; else -> 6 }
+        if (!spots.hinted) main.postDelayed({
+            if (isResumedNow && !spots.hinted && sheet == null && grid == null && snackView == null && !urlField.hasFocus()) { spots.hinted = true; snack("Hold the bar to move it", null, 6000) }
+        }, 4000)
+    }
+
+    /** How many pages stay loaded in the background. Phones with lots of memory keep more, so going back to a tab doesn't start it over. */
+    private var maxLive = 6
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (!started) return
+        // the phone is short on memory: let go of tab pictures you can't see (they're still on disk)
+        if (level >= TRIM_MEMORY_BACKGROUND && grid == null) tabs.forEach { if (it !== active && !it.private) it.thumb = null }
     }
 
     override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
         if (arcDragging) { arcDrag(ev); return true }
-        if (started && ::homeWrap.isInitialized && homeWrap.visibility == View.VISIBLE && sheet == null && grid == null && !urlField.hasFocus()) {
-            val r = android.graphics.Rect(); barHolder.getGlobalVisibleRect(r)
-            if (!(ev.actionMasked == android.view.MotionEvent.ACTION_DOWN && r.contains(ev.rawX.toInt(), ev.rawY.toInt()))) homeSwipe.feed(ev)
-        }
+        // sideways swipes on the home screen open the glance page, unless they started on the bar
+        if (ev.actionMasked == android.view.MotionEvent.ACTION_DOWN)
+            homeTouch = started && homeShown && sheet == null && grid == null && !urlField.hasFocus() && !onBar(ev.rawX, ev.rawY)
+        if (homeTouch) homeSwipe.feed(ev)
         return super.dispatchTouchEvent(ev)
     }
 
@@ -205,7 +239,7 @@ class MainActivity : Activity() {
         checkForUpdateQuietly()
         if (!started) return
         if (!privacyMode) autoPark()
-        refreshTabPill()
+        refreshTabCount()
         if (glanceShown) refreshGlance(fetch = false)
     }
 
@@ -222,7 +256,7 @@ class MainActivity : Activity() {
         if (!::updateBtn.isInitialized) return
         val was = updateBtn.visibility == View.VISIBLE
         updateBtn.tag = r
-        if (r != null && !was) {
+        if (r != null && !was && !urlField.hasFocus()) {
             TransitionManager.beginDelayedTransition(barFull, ChangeBounds().apply { duration = 260; interpolator = Ui.softBounce })
             updateBtn.visibility = View.VISIBLE
             updateBtn.scaleX = 0.6f; updateBtn.scaleY = 0.6f
@@ -245,7 +279,10 @@ class MainActivity : Activity() {
     override fun onPause() {
         super.onPause()
         isResumedNow = false
-        if (started) { saveTabs(); if (privacyMode) savePrivacyTabs() }
+        if (started) {
+            saveTabs(); if (privacyMode) savePrivacyTabs()
+            if (main.hasCallbacks(historySave)) { main.removeCallbacks(historySave); history.save() }
+        }
         SearchWidget.refresh(this)
         ListWidget.refresh(this)
     }
@@ -260,6 +297,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         if (started && privacyMode) privacyTabs.forEach { closeSession(it) }
         updateReceiver?.let { runCatching { unregisterReceiver(it) } }
+        Downloads.onSaved = null; Autofill.onColor = null
         super.onDestroy()
     }
 
@@ -443,15 +481,6 @@ class MainActivity : Activity() {
         }
         root.addView(progress, FrameLayout.LayoutParams(MATCH_PARENT, dp(3), Gravity.TOP))
 
-        // ---- tab pill (top-right, away from the palm)
-        tabPill = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8), dp(4), dp(12), dp(4))
-            elevation = dp(6).toFloat()
-        }
-        root.addView(tabPill, FrameLayout.LayoutParams(WRAP_CONTENT, dp(42), Gravity.TOP or Gravity.START))
-        makePillDraggable()
-
         // ---- suggestions (above the bar while typing)
         suggestList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(6), dp(6), dp(6), dp(6)) }
         suggestScroll = CappedScroll(this).apply {
@@ -463,14 +492,13 @@ class MainActivity : Activity() {
         root.addView(suggestScroll, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
 
         // ---- floating bar
-        barHolder = SwipeUpFrame(this, onSwipeUp = { showTabs() },
-            // swipe down on the bar tucks it into the little bubble (only over a page, not on the home screen or while typing)
-            canSwipeDown = { !minimized && !fullscreen && homeWrap.visibility != View.VISIBLE && !urlField.hasFocus() && findBar.visibility != View.VISIBLE },
-            onSwipeDown = { setMinimized(true) }).apply { clipChildren = false }
+        barHolder = BarFrame(this, barHost(mini = false)).apply { clipChildren = false; clipToPadding = false }
+        miniHolder = BarFrame(this, barHost(mini = true)).apply { clipChildren = false; clipToPadding = false; visibility = View.INVISIBLE }
         barFull = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(6), 0, dp(6), 0)
             elevation = dp(10).toFloat()
+            isClickable = true   // a tap between two buttons belongs to the bar, not to the page under it
         }
         engineChip = Ui.text(this, "G", 15f, bold = true).apply {
             gravity = Gravity.CENTER; background = Ui.chip(this@MainActivity, radiusDp = 18f)
@@ -495,7 +523,8 @@ class MainActivity : Activity() {
                 override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
                 override fun afterTextChanged(s: Editable?) { if (hasFocus()) showSuggestions(s?.toString() ?: "") }
             })
-            setOnLongClickListener { if (!hasFocus()) { toggleEngine(); true } else false }
+            // holding picks the bar up (see BarFrame); while typing, a hold selects text as usual
+            setOnLongClickListener { !hasFocus() }
         }
         starBtn = Ui.text(this, "☆", 20f).apply {
             gravity = Gravity.CENTER; layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
@@ -524,7 +553,20 @@ class MainActivity : Activity() {
             setOnLongClickListener { holdArc() }
             Ui.squish(this)
         }
-        barFull.addView(engineChip); barFull.addView(urlField); barFull.addView(shieldBtn); barFull.addView(starBtn); barFull.addView(updateBtn); barFull.addView(menuBtn)
+        // your tabs: the number is how many are open
+        tabsNum = Ui.text(this, "", 12f, bold = true).apply { gravity = Gravity.CENTER; maxLines = 1; setShadowLayer(0f, 0f, 0f, 0); includeFontPadding = false }
+        tabsBtn = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)); isClickable = true
+            addView(tabsNum, FrameLayout.LayoutParams(dp(25), dp(25), Gravity.CENTER))
+            setOnClickListener { showTabs() }
+            Ui.squish(this)
+        }
+        clearBtn = Ui.text(this, "×", 18f).apply {
+            gravity = Gravity.CENTER; visibility = View.GONE; layoutParams = LinearLayout.LayoutParams(dp(44), dp(40)); contentDescription = "Clear"
+            setOnClickListener { if (urlField.text.isEmpty()) hideKeyboard() else urlField.setText("") }
+            Ui.squish(this)
+        }
+        barFull.addView(engineChip); barFull.addView(urlField); barFull.addView(clearBtn); barFull.addView(shieldBtn); barFull.addView(starBtn); barFull.addView(updateBtn); barFull.addView(tabsBtn); barFull.addView(menuBtn)
         barHolder.addView(barFull, FrameLayout.LayoutParams(MATCH_PARENT, dp(54)))
 
         findBar = LinearLayout(this).apply {
@@ -554,33 +596,50 @@ class MainActivity : Activity() {
 
         barMini = Ui.text(this, "", 12.5f, bold = true).apply {
             gravity = Gravity.CENTER
-            setPadding(dp(14), 0, dp(14), 0); visibility = View.GONE
-            maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(16), 0, dp(16), 0)
+            maxLines = 1; ellipsize = TextUtils.TruncateAt.END; maxWidth = dp(280)
             elevation = dp(8).toFloat()
-            setOnClickListener { setMinimized(false) }
-            setOnLongClickListener { holdArc() }
+            setOnClickListener { tucked = false; setMinimized(false) }
         }
-        barHolder.addView(barMini, FrameLayout.LayoutParams(WRAP_CONTENT, dp(30), Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM))
-        root.addView(barHolder, FrameLayout.LayoutParams(MATCH_PARENT, dp(54), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
+        miniHolder.addView(barMini, FrameLayout.LayoutParams(WRAP_CONTENT, dp(MINI_H)))
+        // both sit at the screen's corner and are moved into place by translation, so moving them never re-lays out the page
+        root.addView(barHolder, FrameLayout.LayoutParams(barWidth(), dp(BAR_H), Gravity.TOP or Gravity.LEFT))
+        root.addView(miniHolder, FrameLayout.LayoutParams(WRAP_CONTENT, dp(MINI_H), Gravity.TOP or Gravity.LEFT))
+        miniHolder.addOnLayoutChangeListener { _, l, _, r, _, ol, _, or_, _ -> if (r - l != or_ - ol) placeBar() }
 
         root.setOnApplyWindowInsetsListener { _, ins ->
             val bars = ins.getInsets(WindowInsets.Type.systemBars())
             val ime = ins.getInsets(WindowInsets.Type.ime())
+            val moved = statusInset != bars.top || navInset != bars.bottom
             statusInset = bars.top
             bottomInset = maxOf(bars.bottom, ime.bottom)
             navInset = bars.bottom
+            val was = lastIme
             // autofill strip rides on top of the keyboard, and goes away with it
-            if (lastIme > 0 && ime.bottom == 0) hideFillStrip()
-            else if (fillStrip != null && ime.bottom != lastIme) main.post { if (fillStrip != null) showFillStrip(animate = false) }
+            if (was > 0 && ime.bottom == 0) hideFillStrip()
+            else if (fillStrip != null && ime.bottom != was) main.post { if (fillStrip != null) showFillStrip(animate = false) }
             lastIme = ime.bottom
-            home.setPadding(0, statusInset + dp(24), 0, navInset + dp(96))
-            (gecko.layoutParams as FrameLayout.LayoutParams).topMargin = if (fullscreen) 0 else statusInset
-            (progress.layoutParams as FrameLayout.LayoutParams).topMargin = statusInset
-            main.post { placePill(animate = false) }
-            sizeBar()
-            root.requestLayout()
+            if (!imeMoving) imeNow = ime.bottom
+            if (moved) {
+                (gecko.layoutParams as FrameLayout.LayoutParams).topMargin = if (fullscreen) 0 else statusInset
+                (progress.layoutParams as FrameLayout.LayoutParams).topMargin = statusInset
+                (switchCover.layoutParams as FrameLayout.LayoutParams).topMargin = statusInset
+                root.requestLayout()
+            }
+            if (was == 0 && ime.bottom > 0) pageKeyboard(true) else if (was > 0 && ime.bottom == 0) pageKeyboard(false)
+            sizeBar(); homePads(); fitSheet()
             ins
         }
+        // the bar rides up and down with the keyboard, frame by frame, instead of jumping
+        root.setWindowInsetsAnimationCallback(object : WindowInsetsAnimation.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+            private fun ime(a: WindowInsetsAnimation) = a.typeMask and WindowInsets.Type.ime() != 0
+            override fun onPrepare(a: WindowInsetsAnimation) { if (ime(a)) { imeMoving = true; main.removeCallbacks(imeSettle); main.postDelayed(imeSettle, 900) } }
+            override fun onProgress(ins: WindowInsets, running: MutableList<WindowInsetsAnimation>): WindowInsets {
+                if (imeMoving) { imeNow = ins.getInsets(WindowInsets.Type.ime()).bottom; placeBar() }
+                return ins
+            }
+            override fun onEnd(a: WindowInsetsAnimation) { if (ime(a)) { main.removeCallbacks(imeSettle); imeSettle.run() } }
+        })
         skin()
         // fold / unfold: rebuild everything for the new screen size once it's laid out
         root.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or_, ob ->
@@ -601,15 +660,14 @@ class MainActivity : Activity() {
         val w = root.width; val h = root.height
         if (w == 0 || (w == lastW && h == lastH)) return
         lastW = w; lastH = h
-        sizeBar()
-        if (homeWrap.visibility == View.VISIBLE) { refreshHome(); applyHomeBackground() }
+        spot = spots.get(w >= dp(560))
+        sizeBar(); homePads(force = true)
+        if (homeShown) { refreshHome(force = true); applyHomeBackground() }
         if (glanceShown) { glance?.translationX = 0f; home.translationX = -w * 0.25f; refreshGlance(false) }
-        if (grid != null) rebuildGrid()
+        if (grid != null) { closeGrid(null, animate = false); openGrid(zoomIn = false) }
         if (sheet != null) closeSheet(animate = false)
-        if (findBar.visibility != View.VISIBLE) setMinimized(minimized)
         applyPagePad()
-        refreshTabPill()
-        placePill(animate = false)
+        refreshTabCount()
     }
 
     private fun barWidth(): Int {
@@ -617,42 +675,196 @@ class MainActivity : Activity() {
         return minOf(w - dp(24), dp(620))
     }
 
-    private fun sizeBar() {
-        val barW = barWidth()
-        (barHolder.layoutParams as FrameLayout.LayoutParams).apply {
-            width = if (minimized) WRAP_CONTENT else barW; bottomMargin = bottomInset + dp(10)
+    // ---- the bar: hold it to pick it up, put it anywhere. It keeps a spot for folded and one for unfolded.
+
+    private val spots by lazy { BarSpots(this) }
+    private var spot = BarSpot()
+    /** Swiped away by hand: stays small until you tap it, however you scroll. */
+    private var tucked = false
+    private var barDragging = false
+    private var barSlide: android.animation.ValueAnimator? = null
+    private var imeNow = 0
+    private var imeMoving = false
+    private val imeSettle = Runnable { imeMoving = false; imeNow = lastIme; placeBar() }
+
+    private fun rootW() = root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+    private fun rootH() = root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+    private fun barRoom(ime: Int) = BarRoom(rootW(), rootH(), statusInset, navInset, ime, dp(12), dp(10))
+    private fun miniW() = miniHolder.width.takeIf { it > 0 } ?: dp(120)
+
+    /** Top of the bar as it'll be once the keyboard has settled. */
+    private fun barTop(ime: Int = lastIme) = BarMath.top(spot, barRoom(ime), dp(BAR_H))
+
+    /** Moves both sizes of the bar to the spot. No layout, just translation. */
+    private fun placeBar(animate: Boolean = false) {
+        if (!::miniHolder.isInitialized || barDragging) return
+        val r = barRoom(imeNow); val h = dp(BAR_H)
+        val fx = BarMath.left(spot, r, barWidth()); val fy = BarMath.top(spot, r, h)
+        val mx = BarMath.left(spot, r, miniW()); val my = BarMath.miniTop(spot, r, h, dp(MINI_H))
+        barSlide?.cancel(); barSlide = null
+        if (!animate) {
+            barHolder.translationX = fx; barHolder.translationY = fy
+            miniHolder.translationX = mx; miniHolder.translationY = my
+            return
         }
-        // only as tall as its rows, and never above the status bar, even with the keyboard up
-        val rootH = root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
-        val bottom = bottomInset + dp(10) + dp(54) + dp(8)
-        (suggestScroll.layoutParams as FrameLayout.LayoutParams).apply {
-            width = barW; bottomMargin = bottom; height = WRAP_CONTENT
+        val a = floatArrayOf(barHolder.translationX, barHolder.translationY, miniHolder.translationX, miniHolder.translationY)
+        barSlide = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 360; interpolator = Ui.softBounce
+            addUpdateListener {
+                val t = it.animatedValue as Float
+                barHolder.translationX = a[0] + (fx - a[0]) * t; barHolder.translationY = a[1] + (fy - a[1]) * t
+                miniHolder.translationX = a[2] + (mx - a[2]) * t; miniHolder.translationY = a[3] + (my - a[3]) * t
+            }
+            start()
         }
-        suggestScroll.maxHeight = minOf(dp(460), rootH - bottom - statusInset - dp(12)).coerceAtLeast(dp(120))
-        barHolder.requestLayout(); suggestScroll.requestLayout()
     }
 
-    private fun setMinimized(min: Boolean) {
-        if (min == minimized || fullscreen) return
-        if (min && urlField.hasFocus()) return
-        minimized = min
-        val t = ChangeBounds().apply { duration = 320; interpolator = Ui.softBounce; addTarget(barHolder); addTarget(barFull); addTarget(barMini) }
-        TransitionManager.beginDelayedTransition(root, t)
-        barFull.visibility = if (min) View.GONE else View.VISIBLE
-        barMini.visibility = if (min) View.VISIBLE else View.GONE
-        // shrunk: the holder hugs the little pill so it doesn't cover buttons on the page (cookie banners etc.)
-        (barHolder.layoutParams as FrameLayout.LayoutParams).apply {
-            height = if (min) dp(30) else dp(54)
-            width = if (min) WRAP_CONTENT else barWidth()
+    private fun moveBarTo(s: BarSpot) {
+        spot = s
+        spots.set(rootW() >= dp(560), s)
+        placeBar(animate = true); sizeBar(place = false); homePads()
+    }
+
+    private fun barHost(mini: Boolean) = object : BarFrame.Host {
+        private var x0 = 0f; private var y0 = 0f; private var centred = false
+        private val v: BarFrame get() = if (mini) miniHolder else barHolder
+        private fun idle() = !fullscreen && !urlField.hasFocus() && findBar.visibility != View.VISIBLE
+
+        // the shield and the thumb arc have a hold of their own
+        override fun canHold(rawX: Float, rawY: Float) = idle() &&
+            (mini || !(over(shieldBtn, rawX, rawY) || (liveMenuStyle == "arc" && over(menuBtn, rawX, rawY))))
+        override fun canTuck() = !mini && idle() && !homeShown
+        override fun canFlip() = idle() && tabs.size > 1 && grid == null && sheet == null
+        override fun low() = spot.low
+
+        override fun onTabs() {
+            val dir = if (spot.low) -1f else 1f
+            barFull.animate().translationY(dir * dp(12)).setDuration(90).withEndAction {
+                barFull.animate().translationY(0f).setDuration(260).setInterpolator(Ui.bounce).start()
+            }.start()
+            showTabs()
         }
-        barHolder.requestLayout()
-        if (!min) barFull.apply { scaleX = 0.94f; scaleY = 0.94f; animate().scaleX(1f).scaleY(1f).setDuration(300).setInterpolator(Ui.bounce).start() }
+        override fun onTuck() { tucked = true; setMinimized(true) }
+
+        override fun onPickUp() {
+            barSlide?.cancel(); barDragging = true
+            x0 = v.translationX; y0 = v.translationY
+            centred = spot.x == 0.5f
+            v.pivotX = v.width / 2f; v.pivotY = v.height / 2f
+            v.animate().scaleX(1.05f).scaleY(1.05f).setDuration(140).setInterpolator(null).start()
+        }
+
+        /** How close to the middle pulls it in. A bar that already fills the screen needs a real shove to count as sideways. */
+        private fun snapX() = if (v.width > rootW() * 0.8f) rootW() * 0.2f else dp(28).toFloat()
+
+        override fun onMove(dx: Float, dy: Float) {
+            v.translationX = x0 + dx
+            v.translationY = (y0 + dy).coerceIn(statusInset.toFloat(), (rootH() - navInset - v.height).toFloat())
+            val now = Math.abs(v.translationX + v.width / 2f - rootW() / 2f) < snapX()
+            if (now != centred) { centred = now; if (now) v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK) }
+        }
+
+        override fun onDrop() {
+            barDragging = false
+            v.animate().scaleX(1f).scaleY(1f).setDuration(280).setInterpolator(Ui.bounce).start()
+            v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+            spots.hinted = true
+            moveBarTo(BarMath.spot(v.translationX + v.width / 2f, v.translationY, v.height, barRoom(0), snapX(), dp(18).toFloat()))
+        }
+
+        override fun onFlipMove(dx: Float) { v.getChildAt(0).translationX = dx * 0.25f }
+        override fun onFlip(dir: Int) {
+            v.getChildAt(0).animate().translationX(0f).setDuration(260).setInterpolator(Ui.softBounce).start()
+            if (dir != 0) flipTab(dir)
+        }
+    }
+
+    /** Typing on a page: the bar shrinks out of the way of what you're typing, and comes back with the keyboard's exit. */
+    private var shrunkForTyping = false
+    private fun pageKeyboard(open: Boolean) {
+        if (open) {
+            if (minimized || urlField.hasFocus() || findBar.visibility == View.VISIBLE || sheet != null || grid != null || homeShown) return
+            shrunkForTyping = true; setMinimized(true)
+        } else if (shrunkForTyping) { shrunkForTyping = false; if (!tucked) setMinimized(false) }
+    }
+
+    /** Keeps the home screen's clock and shortcuts clear of the bar, wherever it is. */
+    private fun homePads(force: Boolean = false) {
+        if (!::home.isInitialized) return
+        val top = barTop(0).toInt()
+        val up = if (spot.low) statusInset + dp(24) else top + dp(BAR_H) + dp(24)
+        val down = if (spot.low) rootH() - top + dp(32) else navInset + dp(28)
+        if (force || home.paddingTop != up || home.paddingBottom != down) home.setPadding(0, up, 0, down)
+    }
+
+    /** Bottom margin that keeps something [h] tall near the bottom of the screen clear of the bar and the keyboard. */
+    private fun clearOfBar(h: Int): Int {
+        val base = bottomInset + dp(10)
+        if (barHolder.visibility != View.VISIBLE && miniHolder.visibility != View.VISIBLE) return base
+        val top = if (minimized) BarMath.miniTop(spot, barRoom(lastIme), dp(BAR_H), dp(MINI_H)) else barTop()
+        val bottom = top + dp(if (minimized) MINI_H else BAR_H)
+        val from = rootH() - base - h
+        return if (bottom > from - dp(4) && top < rootH() - base + dp(4)) (rootH() - top).toInt() + dp(8) else base
+    }
+
+    /** Fits the bar's width and the suggestions panel to the screen. [place] also puts the bar on its spot. */
+    private fun sizeBar(place: Boolean = true) {
+        val barW = barWidth()
+        val lp = barHolder.layoutParams as FrameLayout.LayoutParams
+        if (lp.width != barW) { lp.width = barW; barHolder.requestLayout() }
+        // suggestions open on whichever side of the bar has more room, never under the status bar or the keyboard
+        val at = barTop()
+        val above = at - statusInset - dp(16)
+        val below = rootH() - bottomInset - at - dp(BAR_H) - dp(18)
+        val up = above >= below
+        val want = FrameLayout.LayoutParams(barW, WRAP_CONTENT, (if (up) Gravity.BOTTOM else Gravity.TOP) or Gravity.LEFT).apply {
+            leftMargin = BarMath.left(spot, barRoom(lastIme), barW).toInt()
+            if (up) bottomMargin = (rootH() - at).toInt() + dp(8) else topMargin = at.toInt() + dp(BAR_H) + dp(8)
+        }
+        val now = suggestScroll.layoutParams as FrameLayout.LayoutParams
+        val cap = minOf(dp(460).toFloat(), if (up) above else below).toInt().coerceAtLeast(dp(120))
+        if (now.width != want.width || now.gravity != want.gravity || now.leftMargin != want.leftMargin || now.topMargin != want.topMargin ||
+            now.bottomMargin != want.bottomMargin || suggestScroll.maxHeight != cap) {
+            suggestScroll.maxHeight = cap; suggestScroll.layoutParams = want
+        }
+        if (place) placeBar()
+    }
+
+    /** Shrinks the bar to its small version or brings it back. Only fades and scales, so scrolling stays smooth. */
+    private fun setMinimized(min: Boolean) {
+        if (min == minimized || fullscreen || barDragging) return
+        if (min && (urlField.hasFocus() || findBar.visibility == View.VISIBLE)) return
+        minimized = min
+        if (!min) shrunkForTyping = false
+        val inn = if (min) miniHolder else barHolder
+        val out = if (min) barHolder else miniHolder
+        // both grow and shrink around the small bar's place, so one seems to turn into the other
+        barHolder.pivotX = miniHolder.translationX + miniW() / 2f - barHolder.translationX
+        barHolder.pivotY = miniHolder.translationY + dp(MINI_H) / 2f - barHolder.translationY
+        miniHolder.pivotX = miniW() / 2f; miniHolder.pivotY = dp(MINI_H) / 2f
+        if (inn.visibility != View.VISIBLE) {
+            inn.alpha = 0f; inn.scaleX = if (min) 1.35f else 0.7f; inn.scaleY = if (min) 1.35f else 0.7f
+            inn.visibility = View.VISIBLE
+        }
+        inn.animate().alpha(1f).scaleX(1f).scaleY(1f).setStartDelay(0).setDuration(if (min) 200 else 260)
+            .setInterpolator(if (min) android.view.animation.DecelerateInterpolator() else Ui.softBounce).withLayer().start()
+        out.animate().alpha(0f).scaleX(if (min) 0.6f else 1.2f).scaleY(if (min) 0.6f else 1.2f).setStartDelay(0).setDuration(if (min) 170 else 120)
+            .setInterpolator(android.view.animation.AccelerateInterpolator()).withLayer()
+            .withEndAction { if (minimized == min && !fullscreen) out.visibility = View.INVISIBLE }.start()
+    }
+
+    /** Puts the right size of the bar on screen with no animation (after fullscreen, find, and so on). */
+    private fun settleBar() {
+        listOf(barHolder to !minimized, miniHolder to minimized).forEach { (v, on) ->
+            v.animate().cancel(); v.alpha = 1f; v.scaleX = 1f; v.scaleY = 1f
+            v.visibility = if (fullscreen) View.GONE else if (on) View.VISIBLE else View.INVISIBLE
+        }
+        placeBar()
     }
 
     private fun setFullscreen(on: Boolean) {
         fullscreen = on
-        barHolder.visibility = if (on) View.GONE else View.VISIBLE
-        tabPill.visibility = if (on) View.GONE else View.VISIBLE
+        settleBar()
         (gecko.layoutParams as FrameLayout.LayoutParams).topMargin = if (on) 0 else statusInset
         gecko.requestLayout()
         applyPagePad()
@@ -682,7 +894,7 @@ class MainActivity : Activity() {
         })
         Icons.set(starBtn, if (t != null && bookmarks.contains(t.url)) "★" else "☆")
         val onPage = t != null && t.url.isNotBlank()
-        shieldBtn.visibility = if (onPage) View.VISIBLE else View.GONE
+        fitBarButtons()
         if (onPage) {
             val off = paused(t)
             // on a checkout page the shield wears the accent colour, so it's easy to find if payment acts up
@@ -691,7 +903,22 @@ class MainActivity : Activity() {
             shieldBtn.contentDescription = if (off) "Protection paused here. Tap to turn it back on." else "Protection on. Tap to pause it on this site."
         }
         engineChip.text = prefs.engineLetter
-        val p = t?.progress ?: 100
+        refreshProgress()
+    }
+
+    /** While you type, the address gets the whole bar. On the home screen there's nothing to bookmark or protect. */
+    private fun fitBarButtons() {
+        val typing = urlField.hasFocus(); val page = active?.url?.isNotBlank() == true
+        fun show(v: View, on: Boolean) { val to = if (on) View.VISIBLE else View.GONE; if (v.visibility != to) v.visibility = to }
+        show(clearBtn, typing)
+        show(shieldBtn, page && !typing); show(starBtn, page && !typing)
+        show(tabsBtn, !typing); show(menuBtn, !typing)
+        show(updateBtn, updateBtn.tag != null && !typing)
+    }
+
+    /** The loading line. On its own, because pages report progress many times a second. */
+    private fun refreshProgress() {
+        val p = active?.progress ?: 100
         if (p in 1..99) {
             progress.animate().alpha(1f).scaleX(p / 100f).setDuration(200).start()
         } else {
@@ -701,89 +928,34 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun refreshTabPill() {
-        tabPill.removeAllViews()
-        val recent = tabs.sortedByDescending { it.lastUsed }.take(3)
-        recent.forEachIndexed { i, t ->
-            val b = Ui.siteBubble(this, t.url.ifBlank { "new" }, 24)
-            (b.layoutParams as LinearLayout.LayoutParams).marginStart = if (i == 0) 0 else -dp(6)
-            if (t === active) b.alpha = 1f else b.alpha = 0.85f
-            tabPill.addView(b)
-        }
-        val count = Ui.text(this, tabs.size.toString(), 13f, bold = true).apply {
-            setPadding(dp(8), 0, 0, 0)
-        }
-        tabPill.addView(count)
-        tabPill.setOnClickListener { showTabs() }
-        tabPill.post { placePill(animate = false) }
+    /** The number on the tabs button. */
+    private fun refreshTabCount() {
+        if (!::tabsNum.isInitialized) return
+        val n = if (tabs.size > 99) "99+" else tabs.size.toString()
+        if (tabsNum.text.toString() == n) return
+        val had = tabsNum.text.isNotEmpty()
+        tabsNum.text = n
+        tabsNum.textSize = if (n.length > 2) 9.5f else 12f
+        tabsBtn.contentDescription = "Tabs, ${tabs.size} open"
+        if (had) tabsNum.animate().scaleX(1.18f).scaleY(1.18f).setDuration(90).withEndAction {
+            tabsNum.animate().scaleX(1f).scaleY(1f).setDuration(260).setInterpolator(Ui.bounce).start()
+        }.start()
     }
 
-    // ---- the tab bubble: drag it anywhere; it sticks to the nearest side
-    private val pillPrefs get() = getSharedPreferences("pill", MODE_PRIVATE)
-
-    private fun pillBounds(): IntArray {
-        val rw = root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
-        val rh = root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
-        val pw = tabPill.width.takeIf { it > 0 } ?: dp(90)
-        val ph = dp(42)
-        val minY = statusInset + dp(8)
-        val maxY = (rh - bottomInset - dp(54 + 10 + 12) - ph).coerceAtLeast(minY)
-        return intArrayOf(rw, pw, minY, maxY)
-    }
-
-    private fun placePill(animate: Boolean) {
-        if (!::tabPill.isInitialized) return
-        val (rw, pw, minY, maxY) = pillBounds().let { listOf(it[0], it[1], it[2], it[3]) }
-        val right = pillPrefs.getBoolean("right", true)
-        val frac = pillPrefs.getFloat("y", 0f)
-        val x = if (right) rw - pw - dp(12) else dp(12)
-        val y = (minY + (maxY - minY) * frac).toInt()
-        val lp = tabPill.layoutParams as FrameLayout.LayoutParams
-        if (animate) {
-            tabPill.animate().translationX((x - lp.leftMargin).toFloat()).translationY((y - lp.topMargin).toFloat())
-                .setDuration(320).setInterpolator(Ui.softBounce).withEndAction {
-                    tabPill.translationX = 0f; tabPill.translationY = 0f
-                    lp.leftMargin = x; lp.topMargin = y; tabPill.layoutParams = lp
-                }.start()
-        } else {
-            tabPill.translationX = 0f; tabPill.translationY = 0f
-            lp.leftMargin = x; lp.topMargin = y; tabPill.layoutParams = lp
-        }
-    }
-
-    private fun makePillDraggable() {
-        var downX = 0f; var downY = 0f; var dragging = false
-        val slop = android.view.ViewConfiguration.get(this).scaledTouchSlop
-        tabPill.setOnTouchListener { v, e ->
-            val lp = v.layoutParams as FrameLayout.LayoutParams
-            when (e.actionMasked) {
-                android.view.MotionEvent.ACTION_DOWN -> { downX = e.rawX; downY = e.rawY; dragging = false; true }
-                android.view.MotionEvent.ACTION_MOVE -> {
-                    val dx = e.rawX - downX; val dy = e.rawY - downY
-                    if (!dragging && kotlin.math.hypot(dx, dy) > slop * 1.5f) {
-                        dragging = true
-                        v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                        v.animate().scaleX(1.12f).scaleY(1.12f).setDuration(120).start()
-                    }
-                    if (dragging) { v.translationX = dx; v.translationY = dy }
-                    true
-                }
-                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
-                    if (dragging) {
-                        val (rw, pw, minY, maxY) = pillBounds().let { listOf(it[0], it[1], it[2], it[3]) }
-                        val cx = lp.leftMargin + v.translationX + pw / 2f
-                        val y = (lp.topMargin + v.translationY).coerceIn(minY.toFloat(), maxY.toFloat())
-                        pillPrefs.edit().putBoolean("right", cx > rw / 2f)
-                            .putFloat("y", if (maxY > minY) (y - minY) / (maxY - minY) else 0f).apply()
-                        v.animate().scaleX(1f).scaleY(1f).setDuration(260).setInterpolator(Ui.bounce).start()
-                        placePill(animate = true)
-                    } else if (e.actionMasked == android.view.MotionEvent.ACTION_UP) v.performClick()
-                    dragging = false
-                    true
-                }
-                else -> false
-            }
-        }
+    /** Swiping the bar sideways: the next or previous tab slides in over the page. */
+    private fun flipTab(dir: Int) {
+        val i = tabs.indexOf(active)
+        val t = tabs.getOrNull(i + dir)
+        if (t == null || active == null) { root.performHapticFeedback(HapticFeedbackConstants.REJECT); return }
+        val pic = t.thumb
+        root.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+        if (pic == null || t.url.isBlank() || homeShown) { select(t); return }
+        capture()
+        switchCover.animate().cancel()
+        switchCover.setImageBitmap(pic); switchCover.alpha = 1f; switchCover.visibility = View.VISIBLE
+        switchCover.translationX = dir * rootW().toFloat()
+        switchCover.animate().translationX(0f).setStartDelay(0).setDuration(240).setInterpolator(android.view.animation.DecelerateInterpolator(1.6f))
+            .withEndAction { if (t in tabs && sheet == null && grid == null) select(t) else hideCover() }.start()
     }
 
     private fun toggleEngine() {
@@ -800,13 +972,15 @@ class MainActivity : Activity() {
 
     private fun onUrlFocus(has: Boolean) {
         if (has) {
-            setMinimized(false)
+            tucked = false; setMinimized(false); dropSnack()
             val u = active?.url ?: ""
+            fitBarButtons()
             urlField.setText(u)
             urlField.gravity = Gravity.CENTER_VERTICAL or Gravity.START
             urlField.selectAll()
             showSuggestions("")
         } else {
+            sugFor++   // anything still being looked up is no longer wanted
             urlField.gravity = Gravity.CENTER_VERTICAL or Gravity.CENTER_HORIZONTAL
             suggestScroll.visibility = View.GONE
             refreshBar()
@@ -830,8 +1004,10 @@ class MainActivity : Activity() {
         val t = active ?: newTab("", select = true)
         if (t !in tabs) return
         t.url = url
-        showHome(false)
+        showHome(false); paintTop()
+        hideCover()
         val s = ensureSession(t) ?: return
+        t.reviving = false
         s.loadUri(url)
         attachWhenOpen(s, 0)
         refreshBar()
@@ -839,62 +1015,123 @@ class MainActivity : Activity() {
 
     private var suggestTask = Runnable { }
 
-    private fun showSuggestions(q: String) {
-        suggestList.removeAllViews()
-        val query = q.trim()
-        val rows = ArrayList<Triple<String, String, () -> Unit>>() // icon+title, subtitle, action
-        if (query.isNotEmpty()) {
-            val asUrl = toUrl(query, prefs)
-            if (!asUrl.startsWith(prefs.searchUrl(""))) rows += Triple("→  ${host(asUrl)}", asUrl) { go(query) }
-            rows += Triple("⌕  $query", "Search ${prefs.engineName}") { hideKeyboard(); load(prefs.searchUrl(query)) }
-            val lq = query.lowercase()
-            fun match(p: Page) = p.url.lowercase().contains(lq) || p.title.lowercase().contains(lq)
-            val seen = HashSet<String>()
-            tabs.filter { it !== active && (it.url.lowercase().contains(lq) || it.title.lowercase().contains(lq)) }.take(2).forEach { t ->
-                seen += t.url; rows += Triple("⧉  ${t.label}", "Switch to tab") { hideKeyboard(); select(t) }
-            }
-            bookmarks.items.filter { match(it) && seen.add(it.url) }.take(3).forEach { p -> rows += Triple("★  ${p.label}", p.url) { hideKeyboard(); load(p.url) } }
-            parked.items.filter { match(it) && seen.add(it.url) }.take(2).forEach { p -> rows += Triple("⏸  ${p.label}", "Later · " + host(p.url)) { hideKeyboard(); unpark(p) } }
-            history.items.asSequence().filter { match(it) && seen.add(it.url) }.take(5).forEach { p -> rows += Triple("↺  ${p.label}", p.url) { hideKeyboard(); load(p.url) } }
-        } else {
-            bookmarks.items.take(6).forEach { p -> rows += Triple("★  ${p.label}", p.url) { hideKeyboard(); load(p.url) } }
-            parked.items.take(4).forEach { p -> rows += Triple("⏸  ${p.label}", "Later · " + host(p.url)) { hideKeyboard(); unpark(p) } }
+    /** One line in the list above the bar. [site] shows that site's icon, otherwise [icon] is drawn. */
+    private class Sug(val icon: String, val site: String?, val title: String, val sub: String?, val act: () -> Unit)
+    private inner class SugRow {
+        val icon = Ui.text(this@MainActivity, "", 16f, bold = true).apply { gravity = Gravity.CENTER; layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(12) } }
+        val title = Ui.text(this@MainActivity, "", 16f, bold = true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
+        val sub = Ui.text(this@MainActivity, "", 13f, color = Ui.SOFT).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
+        val view = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(52)
+            setPadding(dp(12), dp(7), dp(14), dp(7)); isClickable = true
+            background = android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(Color.parseColor("#33FFF1DC")), null, Ui.chip(this@MainActivity, Color.WHITE, 16f))
+            addView(icon)
+            addView(LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL; addView(title); addView(sub) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         }
-        rows.take(12).forEach { (title, sub, act) -> suggestList.addView(row(title, sub) { act() }) }
-        // wait for a short pause in typing, so fast typing doesn't fire a web request per letter
+        private var shown: String? = null
+        fun bind(s: Sug) {
+            title.text = s.title
+            sub.text = s.sub ?: ""; sub.visibility = if (s.sub.isNullOrBlank()) View.GONE else View.VISIBLE
+            val key = "${s.site}|${s.icon}"
+            if (shown != key) {
+                shown = key; icon.background = null; icon.tag = null
+                Icons.set(icon, s.icon)
+                if (s.site != null) SiteIcons.into(icon, s.site)
+            }
+            view.setOnClickListener { s.act() }
+        }
+    }
+    private val sugRows = ArrayList<SugRow>()
+    private var sugFor = 0
+
+    /** Rows are kept and refilled, never rebuilt, so the list doesn't flicker while you type. */
+    private fun showSugs(list: List<Sug>) {
+        while (sugRows.size < list.size) sugRows += SugRow().also { suggestList.addView(it.view) }
+        sugRows.forEachIndexed { i, r ->
+            val s = list.getOrNull(i)
+            r.view.visibility = if (s == null) View.GONE else View.VISIBLE
+            if (s != null) r.bind(s)
+        }
+        suggestScroll.visibility = if (list.isEmpty() || !urlField.hasFocus()) View.GONE else View.VISIBLE
+    }
+
+    private fun open(url: String): () -> Unit = { hideKeyboard(); load(url) }
+
+    private fun showSuggestions(q: String) {
+        val query = q.trim()
+        val turn = ++sugFor
         main.removeCallbacks(suggestTask)
+        if (query.isEmpty()) {
+            val list = ArrayList<Sug>()
+            copiedLink()?.let { list += it }
+            bookmarks.items.take(6).forEach { p -> list += Sug("★", p.site, p.label, p.site, open(p.url)) }
+            parked.items.take(4).forEach { p -> list += Sug("⏸", p.site, p.label, "Later · " + p.site) { hideKeyboard(); unpark(p) } }
+            suggestScroll.scrollTo(0, 0)
+            showSugs(list)
+            return
+        }
+        // what you typed always works right away; your own pages are looked up in the background and web suggestions join after
+        val asUrl = toUrl(query, prefs)
+        val first = ArrayList<Sug>()
+        if (!asUrl.startsWith(prefs.searchUrl(""))) first += Sug("→", null, host(asUrl), asUrl) { go(query) }
+        val search = Sug("⌕", null, query, "Search ${prefs.engineName}", open(prefs.searchUrl(query)))
+        val openTabs = tabs.filter { it !== active && it.url.isNotBlank() }.map { Page(it.url, it.title) to it }
+        val marks = bookmarks.items.toList(); val later = parked.items.toList(); val past = history.items.toList()
+        var mine: List<Sug> = emptyList(); var top: Sug? = null; var web: List<String> = emptyList()
+        fun draw() {
+            if (turn != sugFor) return
+            val list = ArrayList<Sug>()
+            top?.let { list += it }
+            list += first; list += search
+            web.forEach { w -> list += Sug("⌕", null, w, null, open(prefs.searchUrl(w))) }
+            list += mine
+            showSugs(list)
+        }
+        if (suggestScroll.visibility != View.VISIBLE) draw()
+        Find.pool.execute {
+            if (turn != sugFor) return@execute
+            val seen = HashSet<String>()
+            val hitTabs = Find.best(openTabs.map { it.first }, query, 2)
+            val hitMarks = Find.best(marks, query, 4); val hitLater = Find.best(later, query, 2); val hitPast = Find.best(past, query, 8)
+            // a site whose name starts with what you typed goes to the very top
+            val words = Find.words(query)
+            val best = (hitMarks + hitPast).filter { words.size == 1 && it.site.startsWith(words[0]) }.minByOrNull { it.url.length }
+            main.post {
+                if (turn != sugFor) return@post
+                val rows = ArrayList<Sug>()
+                best?.let { p -> seen += p.url; top = Sug("→", p.site, p.label, p.url.substringAfter("://").removePrefix("www.").removeSuffix("/"), open(p.url)) }
+                hitTabs.forEach { p -> if (seen.add(p.url)) openTabs.firstOrNull { it.first === p }?.second?.let { t -> rows += Sug("⧉", p.site, t.label, "Switch to this tab") { hideKeyboard(); select(t) } } }
+                hitMarks.forEach { p -> if (seen.add(p.url)) rows += Sug("★", p.site, p.label, p.site, open(p.url)) }
+                hitLater.forEach { p -> if (seen.add(p.url)) rows += Sug("⏸", p.site, p.label, "Later · " + p.site) { hideKeyboard(); unpark(p) } }
+                hitPast.forEach { p -> if (rows.size < 9 && seen.add(p.url)) rows += Sug("↺", p.site, p.label, p.url.substringAfter("://").removePrefix("www."), open(p.url)) }
+                mine = rows; draw()
+            }
+        }
+        // wait for a short pause in typing, so fast typing doesn't fire a web request per letter
         if (query.length >= 2 && prefs.suggestions && active?.private != true && !privacyMode) {
             val engine = prefs.engine
             suggestTask = Runnable { Suggest.pool.execute {
+                if (turn != sugFor) return@execute
                 val list = Suggest.fetch(engine, query)
-                main.post {
-                    if (!urlField.hasFocus() || urlField.text.toString().trim() != query || list.isEmpty()) return@post
-                    // place them right under the "search for" row
-                    val at = minOf(suggestList.childCount, 2)
-                    list.reversed().forEach { sq ->
-                        suggestList.addView(row("⌕  $sq", null) { hideKeyboard(); load(prefs.searchUrl(sq)) }, at)
-                    }
-                }
+                main.post { if (turn == sugFor && list.isNotEmpty()) { web = list; draw() } }
             } }
-            main.postDelayed(suggestTask, 180)
+            main.postDelayed(suggestTask, 120)
         }
-        suggestScroll.visibility = if (rows.isEmpty()) View.GONE else View.VISIBLE
-        sizeBar()
     }
 
-    private fun row(title: String, sub: String?, onClick: () -> Unit): LinearLayout {
-        val r = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(9), dp(14), dp(9))
-            isClickable = true
-            background = android.graphics.drawable.RippleDrawable(
-                android.content.res.ColorStateList.valueOf(Color.parseColor("#33FFF1DC")), null,
-                Ui.chip(this@MainActivity, Color.WHITE, 16f))
-            setOnClickListener { onClick() }
+    /** A link sitting on the clipboard, ready to open. Only read when you tap it, so Android doesn't announce it each time. */
+    private fun copiedLink(): Sug? {
+        val cb = getSystemService(ClipboardManager::class.java)
+        val d = try { cb.primaryClipDescription } catch (_: Exception) { null } ?: return null
+        val sure = try { d.classificationStatus == android.content.ClipDescription.CLASSIFICATION_COMPLETE &&
+            d.getConfidenceScore(android.view.textclassifier.TextClassifier.TYPE_URL) > 0.7f } catch (_: Exception) { false }
+        if (!sure) return null
+        return Sug("⎘", null, "Open the link you copied", null) {
+            val text = cb.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+            val url = Regex("""https?://\S+""").find(text)?.value ?: text.trim()
+            if (url.isBlank()) toast("Nothing copied") else go(url)
         }
-        r.addView(Ui.text(this, title, 16f, bold = true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
-        if (!sub.isNullOrBlank()) r.addView(Ui.text(this, sub, 13f, color = Ui.SOFT).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
-        return r
     }
 
     // ============================================================ tabs
@@ -910,7 +1147,7 @@ class MainActivity : Activity() {
         } else {
             t.lastUsed = System.currentTimeMillis() - 1
         }
-        refreshTabPill()
+        refreshTabCount()
         saveTabsSoon()
         return t
     }
@@ -940,9 +1177,10 @@ class MainActivity : Activity() {
             val s = ensureSession(t) ?: return
             attachWhenOpen(s, 0)
         }
+        tucked = false; barScroll.reset(t.lastScrollY)
         if (minimized) setMinimized(false)
-        showHome(t.url.isBlank())
-        refreshBar(); refreshTabPill(); trimSessions(); saveTabsSoon()
+        showHome(t.url.isBlank()); paintTop()
+        refreshBar(); refreshTabCount(); trimSessions(); saveTabsSoon()
         applySite()
         splitTab?.let { st -> main.postDelayed({ showSplitPane(st, 0) }, 60) }
         showBuddy(t.url.isNotBlank() && t.progress < 100)
@@ -959,17 +1197,35 @@ class MainActivity : Activity() {
             // hold a picture of the page we're switching to over the view while it redraws,
             // so there's no solid-colour flash or flicker (popups opening and closing did this twice)
             val pic = t.thumb
-            if (pic != null && ::switchCover.isInitialized) {
-                switchCover.animate().cancel()
+            if (pic != null) {
+                switchCover.animate().cancel(); switchCover.translationX = 0f
                 switchCover.setImageBitmap(pic); switchCover.alpha = 1f; switchCover.visibility = View.VISIBLE
-                switchCover.animate().alpha(0f).setStartDelay(220).setDuration(160).withEndAction { switchCover.visibility = View.GONE; switchCover.setImageDrawable(null) }.start()
-            }
+                // goes as soon as the page has really drawn (onFirstComposite), or after a moment if that never comes
+                coverFor = s
+                main.removeCallbacks(coverTimeout); main.postDelayed(coverTimeout, if (t.reviving) 4000 else 700)
+            } else hideCover()
             gecko.session?.let { runtime.webExtensionController.setTabActive(it, false) }
             gecko.releaseSession()
             gecko.coverUntilFirstPaint(Ui.theme.bg)
             gecko.setSession(s)
             runtime.webExtensionController.setTabActive(s, true)
         }
+    }
+
+    private var coverFor: GeckoSession? = null
+    private val coverTimeout = Runnable { liftCover() }
+
+    /** The page underneath is ready: fade its picture away. */
+    private fun liftCover() {
+        main.removeCallbacks(coverTimeout); coverFor = null
+        if (switchCover.visibility != View.VISIBLE) return
+        switchCover.animate().alpha(0f).setStartDelay(40).setDuration(140).withEndAction { hideCover() }.start()
+    }
+
+    private fun hideCover() {
+        main.removeCallbacks(coverTimeout); coverFor = null
+        switchCover.animate().cancel()
+        switchCover.visibility = View.GONE; switchCover.setImageDrawable(null); switchCover.translationX = 0f
     }
 
     private fun ensureSession(t: Tab): GeckoSession? {
@@ -981,11 +1237,11 @@ class MainActivity : Activity() {
         t.session = s
         attach(t, s)
         s.open(runtime)
-        val state = t.stateJson
         var restored = false
-        if (state != null) {
-            try { GeckoSession.SessionState.fromString(state)?.let { s.restoreState(it); restored = true } } catch (_: Throwable) { }
-        }
+        try {
+            (t.state ?: t.stateJson?.let { GeckoSession.SessionState.fromString(it) })?.let { s.restoreState(it); restored = true }
+        } catch (_: Throwable) { }
+        t.reviving = t.url.isNotBlank()   // it loads from scratch: keep its last picture up until it has drawn something
         if (!restored && t.url.isNotBlank()) s.loadUri(t.url)
         if (t === active) attachWhenOpen(s, 0)
         return s
@@ -993,7 +1249,7 @@ class MainActivity : Activity() {
 
     private fun trimSessions() {
         val live = tabs.filter { it.session != null && it !== active && it !== splitTab }.sortedByDescending { it.lastUsed }
-        live.drop(MAX_LIVE_SESSIONS - 1).forEach { closeSession(it) }
+        live.drop(maxLive - 1).forEach { closeSession(it) }
     }
 
     private fun closeSession(t: Tab) {
@@ -1009,6 +1265,10 @@ class MainActivity : Activity() {
         val i = tabs.indexOf(t)
         if (i < 0) return
         if (park && t.url.isNotBlank() && !t.private) parked.addFront(Page(t.url, t.title))
+        if (t.url.isNotBlank() && !t.private) {
+            closed.add(0, Closed(t.url, t.title, t.state, if (t.state == null) t.stateJson else null, t.group, t.desktop, i, park))
+            while (closed.size > 20) closed.removeAt(closed.size - 1)
+        }
         tabs.removeAt(i)
         if (t === splitTab) exitSplit()
         closeSession(t)
@@ -1017,25 +1277,73 @@ class MainActivity : Activity() {
             val next = tabs.firstOrNull { it.id == t.parentId } ?: tabs.getOrNull(i) ?: tabs.getOrNull(i - 1)
             if (next != null) select(next) else newTab("", select = true)
         }
-        refreshTabPill(); saveTabsSoon()
+        refreshTabCount(); saveTabsSoon()
+    }
+
+    /** Tabs you closed since opening the app, newest first, so any of them can come back with its back button intact. */
+    private class Closed(val url: String, val title: String, val state: GeckoSession.SessionState?, val json: String?, val group: String?,
+                         val desktop: Boolean, val at: Int, val parked: Boolean)
+    private val closed = ArrayList<Closed>()
+
+    private fun reopenClosed() {
+        val c = closed.removeFirstOrNull() ?: run { toast("No closed tabs to bring back"); return }
+        if (privacyMode) { closed.add(0, c); return }
+        if (c.parked) parked.remove(c.url)
+        val t = Tab(c.url, c.title)
+        if (c.state != null) t.state = c.state else t.stateJson = c.json
+        t.group = c.group; t.desktop = c.desktop
+        tabs.add(c.at.coerceIn(0, tabs.size), t)
+        t.thumb = null
+        if (grid != null) { rebuildGrid(); refreshTabCount(); saveTabsSoon() } else select(t)
+    }
+
+    /** "Closed" with an Undo. In Privacy mode closed tabs are gone for good, so there's nothing to undo. */
+    private fun closedNote(park: Boolean) {
+        if (privacyMode || closed.isEmpty()) { toast(if (park) "Moved to Later" else "Closed"); return }
+        snack(if (park) "Moved to Later" else "Tab closed", "Undo" to { reopenClosed() })
+    }
+
+    private var snackView: View? = null
+    private fun dropSnack() { snackView?.let { root.removeView(it) }; snackView = null }
+
+    /** A short note that floats just clear of the bar, with one thing you can tap. */
+    private fun snack(text: String, action: Pair<String, () -> Unit>? = null, ms: Long = 4500) {
+        dropSnack()
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; isClickable = true
+            background = Ui.glass(this@MainActivity, 23f, 0xFA); elevation = dp(18).toFloat()
+            setPadding(dp(18), 0, dp(if (action != null) 6 else 18), 0)
+        }
+        row.addView(Ui.text(this, text, 14f, bold = true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE; maxWidth = minOf(rootW() - dp(150), dp(420)) })
+        fun gone() { if (snackView === row) { snackView = null; row.animate().alpha(0f).translationY(dp(10).toFloat()).setDuration(160).withEndAction { root.removeView(row) }.start() } }
+        if (action != null) row.addView(Ui.text(this, action.first, 14f, bold = true, color = Ui.ACCENT).apply {
+            gravity = Gravity.CENTER; setPadding(dp(16), 0, dp(16), 0)
+            setOnClickListener { gone(); action.second() }
+        }, LinearLayout.LayoutParams(WRAP_CONTENT, MATCH_PARENT).apply { marginStart = dp(8) })
+        val gap = if (grid != null) navInset + dp(84) else clearOfBar(dp(46))
+        root.addView(row, FrameLayout.LayoutParams(WRAP_CONTENT, dp(46), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = gap })
+        snackView = row
+        row.alpha = 0f; row.translationY = dp(14).toFloat()
+        row.animate().alpha(1f).translationY(0f).setDuration(240).setInterpolator(Ui.softBounce).start()
+        main.postDelayed({ gone() }, ms)
     }
 
     /** Closes the tab you're looking at like an old TV switching off, instead of just cutting to the next page. */
-    private fun closeTabOnScreen(t: Tab) {
+    private fun closeTabOnScreen(t: Tab, after: () -> Unit = {}) {
         if (t !in tabs) return
-        if (t !== active || homeWrap.visibility == View.VISIBLE || grid != null || gecko.width == 0) { closeTab(t); return }
+        if (t !== active || homeShown || grid != null || gecko.width == 0) { closeTab(t); after(); return }
         val s = t.session
         capture {
             if (t !in tabs || t.session !== s) return@capture
             val bmp = t.thumb
-            if (bmp == null || t !== active) { closeTab(t); return@capture }
+            if (bmp == null || t !== active) { closeTab(t); after(); return@capture }
             val at = root.indexOfChild(gecko) + 1
             val lp = { FrameLayout.LayoutParams(gecko.width, gecko.height, Gravity.TOP).apply { topMargin = (gecko.layoutParams as FrameLayout.LayoutParams).topMargin } }
             val tube = View(this).apply { setBackgroundColor(Color.BLACK) }
             val img = android.widget.ImageView(this).apply { setImageBitmap(bmp); scaleType = android.widget.ImageView.ScaleType.FIT_XY }
             root.addView(tube, at, lp()); root.addView(img, at + 1, lp())
             tabTransitions.add(tube); tabTransitions.add(img)
-            closeTab(t)
+            closeTab(t); after()
             img.post {
                 if (img in tabTransitions) CloseFx.run(img) {
                     removeTabTransition(img)
@@ -1066,7 +1374,7 @@ class MainActivity : Activity() {
         Io.run { privacyFile.delete(); thumbDir.listFiles()?.forEach { it.delete() }; Prompts.clearUploads(appCtx) }   // and again after any save still queued
         if (privacyMode) { privacyMode = false; privatePayHints.clear(); clearTabTransitions(); window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE) }
         tabs = normalTabs; active = null; normalActive = null; privacyActive = null
-        history.items.clear(); history.save()
+        history.clear(); closed.clear(); SiteIcons.wipe()
         thumbDir.listFiles()?.forEach { it.delete() }
         runtime.storageController.clearData(StorageController.ClearFlags.ALL)
         newTab("", select = true)
@@ -1092,16 +1400,23 @@ class MainActivity : Activity() {
     // ---- persistence
     private val tabsFile get() = File(filesDir, "tabs.json")
     private val saveRunnable = Runnable { saveTabs() }
-    private fun saveTabsSoon() { main.removeCallbacks(saveRunnable); main.postDelayed(saveRunnable, 1200) }
+    private var saveDue = 0L
+    /** [later]: just a new scroll spot, which can wait. Leaving the app always saves at once. */
+    private fun saveTabsSoon(later: Boolean = false) {
+        val now = android.os.SystemClock.uptimeMillis()
+        val at = now + if (later) 8000 else 1200
+        if (saveDue > now && saveDue <= at && later) return   // one is already on its way
+        main.removeCallbacks(saveRunnable); saveDue = at; main.postAtTime(saveRunnable, at)
+    }
 
     /** What gets saved per tab, copied on the main thread (cheap) so the JSON can be built off it. */
-    private class TabSnap(val u: String, val t: String, val ts: Long, val d: Boolean, val s: String?, val a: Boolean, val g: String?)
+    private class TabSnap(val u: String, val t: String, val ts: Long, val d: Boolean, val tab: Tab, val a: Boolean, val g: String?)
 
-    private fun snap(list: List<Tab>, act: Tab?) = list.map { TabSnap(it.url, it.title, it.lastUsed, it.desktop && !it.private, it.stateJson, it === act, it.group) }
+    private fun snap(list: List<Tab>, act: Tab?) = list.map { TabSnap(it.url, it.title, it.lastUsed, it.desktop && !it.private, it, it === act, it.group) }
 
     private fun tabsJson(list: List<TabSnap>): String {
         val a = JSONArray()
-        list.forEach { x -> a.put(JSONObject().put("u", x.u).put("t", x.t).put("ts", x.ts).put("d", x.d).put("s", x.s ?: JSONObject.NULL).put("a", x.a).put("g", x.g ?: JSONObject.NULL)) }
+        list.forEach { x -> a.put(JSONObject().put("u", x.u).put("t", x.t).put("ts", x.ts).put("d", x.d).put("s", x.tab.stateJson ?: JSONObject.NULL).put("a", x.a).put("g", x.g ?: JSONObject.NULL)) }
         return a.toString()
     }
 
@@ -1197,7 +1512,7 @@ class MainActivity : Activity() {
         Prompts.clearUploads(this)   // don't leave copies of files sent from Privacy mode lying around
         window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
         homeBgA.setImageDrawable(null)
-        if (homeWrap.visibility == View.VISIBLE) nextBackground(false) else applyHomeBackground()
+        if (homeShown) nextBackground(false) else applyHomeBackground()
         scheduleBg()
         val back = normalActive?.takeIf { it in tabs } ?: tabs.maxByOrNull { it.lastUsed }
         normalActive = null
@@ -1209,8 +1524,7 @@ class MainActivity : Activity() {
     private var pageDialog: AlertDialog? = null
 
     private fun clearTabTransitions() {
-        switchCover.animate().cancel()
-        switchCover.visibility = View.GONE; switchCover.setImageDrawable(null)
+        hideCover()
         tabTransitions.toList().forEach { removeTabTransition(it) }
         pageDialog?.dismiss(); pageDialog = null
     }
@@ -1240,6 +1554,8 @@ class MainActivity : Activity() {
                 if (o.optBoolean("a")) active = t
             }
         } catch (_: Exception) { }
+        // the page you left off on shows straight away, as a picture, while the engine starts
+        active?.let { t -> thumbOf(t) }
     }
 
     // ============================================================ gecko delegates
@@ -1254,7 +1570,7 @@ class MainActivity : Activity() {
         s.navigationDelegate = object : GeckoSession.NavigationDelegate {
             override fun onLocationChange(session: GeckoSession, url: String?, perms: List<GeckoSession.PermissionDelegate.ContentPermission>, hasUserGesture: Boolean) {
                 if (t.session !== s) return
-                if (url != null && url != "about:blank") t.url = url
+                if (url != null && url != "about:blank") { if (host(url) != host(t.url)) t.topColor = null; t.url = url }
                 if (t !in tabs) return
                 if (t === active) { refreshBar(); applySite() }
                 if (url != null && t === active && payWords.containsMatchIn(url)) {
@@ -1319,9 +1635,10 @@ class MainActivity : Activity() {
         s.contentDelegate = object : GeckoSession.ContentDelegate {
             override fun onTitleChange(session: GeckoSession, title: String?) {
                 if (t.session !== s) return
-                t.title = title ?: ""
-                if (t === active) refreshBar()
+                t.title = title ?: ""   // the bar shows the site, not the title, so there's nothing to redraw
             }
+            override fun onFirstComposite(session: GeckoSession) { if (coverFor === s && !t.reviving) main.postDelayed({ if (coverFor === s) liftCover() }, 60) }
+            override fun onFirstContentfulPaint(session: GeckoSession) { t.reviving = false; if (coverFor === s) main.postDelayed({ if (coverFor === s) liftCover() }, 60) }
             override fun onFullScreen(session: GeckoSession, fullScreen: Boolean) { if (current() && t === active) setFullscreen(fullScreen) }
             override fun onContextMenu(session: GeckoSession, screenX: Int, screenY: Int, element: GeckoSession.ContentDelegate.ContextElement) {
                 if (current()) showContextMenu(t, element)
@@ -1366,20 +1683,20 @@ class MainActivity : Activity() {
         s.progressDelegate = object : GeckoSession.ProgressDelegate {
             override fun onPageStart(session: GeckoSession, url: String) {
                 if (t.session !== s) return
+                if (t === active && !imeMoving) paintTop()
                 t.blocked.clear(); t.translated = false; t.pageLang = null
-                t.progress = 5; if (t === active) { refreshBar(); setMinimized(false) }
+                t.progress = 5; if (t === active) { refreshBar(); barScroll.reset(); if (!tucked) setMinimized(false) }
             }
             override fun onProgressChange(session: GeckoSession, p: Int) {
                 if (t.session !== s) return
-                t.progress = p; if (t === active) { refreshBar(); showBuddy(p < 100) }
+                t.progress = p; if (t === active) { refreshProgress(); showBuddy(p < 100) }
             }
             override fun onPageStop(session: GeckoSession, success: Boolean) {
                 if (t.session !== s) return
                 t.progress = 100
                 if (t === active) { refreshBar(); main.postDelayed({ if (t === active && grid == null) capture() }, 900) }
                 if (success && t.url.startsWith("http") && !t.private) {
-                    history.items.removeAll { it.url == t.url }
-                    history.items.add(0, Page(t.url, t.title))
+                    history.putFront(Page(t.url, t.title))
                     historySaveSoon()
                 }
             }
@@ -1389,8 +1706,8 @@ class MainActivity : Activity() {
             }
             override fun onSessionStateChange(session: GeckoSession, sessionState: GeckoSession.SessionState) {
                 if (t.session !== s) return
-                t.stateJson = sessionState.toString()
-                saveTabsSoon()
+                t.state = sessionState
+                saveTabsSoon(later = true)
             }
         }
 
@@ -1404,20 +1721,36 @@ class MainActivity : Activity() {
         s.scrollDelegate = object : GeckoSession.ScrollDelegate {
             override fun onScrollChanged(session: GeckoSession, scrollX: Int, scrollY: Int) {
                 lastScrollAt = android.os.SystemClock.uptimeMillis()
-                if (t !== active) return
-                val dy = scrollY - t.lastScrollY
-                when {
-                    scrollY <= dp(8) -> setMinimized(false)
-                    dy > dp(6) -> setMinimized(true)
-                    dy < -dp(18) -> setMinimized(false)
-                }
                 t.lastScrollY = scrollY
+                if (t !== active) return
+                val want = barScroll.on(scrollY) ?: return
+                if (!tucked && !shrunkForTyping) setMinimized(want)
             }
         }
     }
 
+    private var topNow = 0
+    private var topAnim: android.animation.ValueAnimator? = null
+
+    /** The strip behind the clock takes the page's own colour, so the page seems to run right to the top. */
+    private fun paintTop() {
+        val t = active
+        val to = if (t == null || t.url.isBlank() || homeShown) Ui.theme.bg else t.topColor ?: Ui.theme.bg
+        if (to == topNow) return
+        val from = topNow; topNow = to
+        topAnim?.cancel()
+        topAnim = android.animation.ValueAnimator.ofArgb(from, to).apply {
+            duration = 220; addUpdateListener { root.setBackgroundColor(it.animatedValue as Int) }; start()
+        }
+        // dark clock and icons over a light page
+        val flags = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+        window.insetsController?.setSystemBarsAppearance(if (android.graphics.Color.luminance(to) > 0.45f) flags else 0, flags)
+    }
+
+    private val barScroll by lazy { BarMath.Scroll(hideAfter = dp(28), showAfter = dp(56), topZone = dp(8)) }
+
     private val historySave = Runnable { history.save() }
-    private fun historySaveSoon() { main.removeCallbacks(historySave); main.postDelayed(historySave, 2000) }
+    private fun historySaveSoon() { main.removeCallbacks(historySave); main.postDelayed(historySave, 10_000) }
 
     private fun recover(t: Tab) {
         if (t !in tabs) {
@@ -1502,8 +1835,8 @@ class MainActivity : Activity() {
     // ============================================================ sheets
 
     private fun showSheet(title: String, action: Pair<String, () -> Unit>? = null, animate: Boolean = true,
-                          secondary: Pair<String, () -> Unit>? = null, accentAction: Boolean = false, fill: (LinearLayout) -> Unit) {
-        closeSheet(animate = false)
+                          secondary: Pair<String, () -> Unit>? = null, accentAction: Boolean = false, body: View? = null, fill: (LinearLayout) -> Unit) {
+        closeSheet(animate = false); dropSnack()
         if (urlField.hasFocus()) hideKeyboard()
         val scrim = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#80000000")); alpha = 0f
@@ -1535,16 +1868,17 @@ class MainActivity : Activity() {
         panel.addView(head)
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         fill(list)
-        panel.addView(ScrollView(this).apply { addView(list); isVerticalScrollBarEnabled = false; isFillViewport = false },
+        // [body] scrolls by itself (long lists), with whatever [fill] adds fixed above it
+        if (body != null) { panel.addView(list); panel.addView(body, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)) }
+        else panel.addView(ScrollView(this).apply { addView(list); isVerticalScrollBarEnabled = false; isFillViewport = false },
             LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
-        val rootW = root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
-        val rootH = root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
-        val w = minOf(rootW - dp(16), dp(640))
-        panel.maxHeight = (rootH - statusInset - navInset - dp(40)).coerceAtLeast(dp(240))
+        val w = minOf(rootW() - dp(16), dp(640))
+        sheetPanel = panel
         scrim.addView(panel, FrameLayout.LayoutParams(w, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
             bottomMargin = navInset + dp(10)
         })
+        fitSheet()
         root.addView(scrim, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         sheet = scrim
         if (animate) {
@@ -1552,6 +1886,18 @@ class MainActivity : Activity() {
             panel.translationY = dp(300).toFloat()
             panel.animate().translationY(0f).setDuration(380).setInterpolator(Ui.softBounce).withLayer().start()
         } else scrim.alpha = 1f
+    }
+
+    private var sheetPanel: CappedColumn? = null
+
+    /** Keeps an open sheet above the keyboard, so search results in it aren't hidden. */
+    private fun fitSheet() {
+        val p = sheetPanel ?: return
+        val lp = p.layoutParams as? FrameLayout.LayoutParams ?: return
+        val under = maxOf(navInset, lastIme) + dp(10)
+        val cap = (rootH() - statusInset - under - dp(30)).coerceAtLeast(dp(200))
+        if (lp.bottomMargin == under && p.maxHeight == cap) return
+        lp.bottomMargin = under; p.maxHeight = cap; p.requestLayout()
     }
 
     private fun closeSheet(animate: Boolean = true) {
@@ -1564,8 +1910,11 @@ class MainActivity : Activity() {
         }
         val s = sheet ?: return
         sheet = null
+        val panel = sheetPanel; sheetPanel = null
+        if (lastIme > 0 && currentFocus != null && currentFocus !== urlField) hideKeyboard()
         if (!animate) { root.removeView(s); return }
         tabTransitions.add(s)
+        panel?.animate()?.translationY(dp(90).toFloat())?.setDuration(170)?.setInterpolator(android.view.animation.AccelerateInterpolator())?.start()
         s.animate().alpha(0f).setDuration(160).withEndAction { removeTabTransition(s) }.start()
     }
 
@@ -1598,18 +1947,87 @@ class MainActivity : Activity() {
         return r
     }
 
-    private fun showParked() {
-        showSheet("Later · ${parked.items.size}") { list ->
-            if (parked.items.isEmpty()) buddy(list)
-            if (parked.items.isEmpty()) list.addView(Ui.text(this, "Nothing in Later. Swipe a tab sideways in the tab view to save it here, or let unused tabs move here on their own.", 13f, color = Ui.SOFT).apply { setPadding(dp(12), dp(8), dp(12), dp(8)) })
-            else list.addView(Ui.text(this, "Tap to reopen · swipe to delete", 12f, color = Ui.SOFT).apply { setPadding(dp(12), 0, 0, dp(6)) })
-            parked.items.forEach { p ->
-                list.addView(pageRow(Ui.siteBubble(this, p.url, 32), p.label, "${host(p.url)} · ${ago(p.time)}",
-                    onClick = { closeSheet(); closeGrid(null); unpark(p) },
-                    onSwipe = { parked.remove(p.url) }))
+    /** A page row whose contents can be swapped, for lists that reuse their rows. */
+    private inner class PageCell {
+        var page: Page? = null
+        var onSwipe: (Page) -> Unit = {}
+        val icon = Ui.siteBubble(this@MainActivity, "", 32)
+        val title = Ui.text(this@MainActivity, "", 16f, bold = true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
+        val sub = Ui.text(this@MainActivity, "", 13f, color = Ui.SOFT).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
+        val view = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            val v = if (Ui.style.compact) 4 else 9
+            setPadding(dp(10), dp(v), dp(10), dp(v))
+            background = android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(Color.parseColor("#33FFF1DC")), null, Ui.chip(this@MainActivity, Color.WHITE, 16f))
+            (icon.layoutParams as LinearLayout.LayoutParams).marginEnd = dp(12)
+            addView(icon)
+            addView(LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL; addView(title); addView(sub) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            isClickable = true
+            setOnTouchListener(Swipe(this) { page?.let { onSwipe(it) } })
+        }
+        fun bind(p: Page, under: String) {
+            view.animate().cancel(); view.translationX = 0f; view.alpha = 1f
+            if (page?.site != p.site) {
+                val fresh = Ui.siteBubble(this@MainActivity, p.url, 32)   // letter and colour for this site
+                icon.text = fresh.text; icon.background = fresh.background
+                SiteIcons.into(icon, p.site)
             }
+            page = p; title.text = p.label; sub.text = under
         }
     }
+
+    /**
+     * Bookmarks, History and Later. Only the rows you can see exist, so thousands of pages open instantly
+     * (they used to be built one by one before the sheet could appear), and there's a search box on top.
+     */
+    private fun showPages(title: String, list: PageList, empty: String, hint: String, under: (Page) -> String,
+                          action: Pair<String, () -> Unit>? = null, onOpen: (Page) -> Unit, onDelete: (Page) -> Unit) {
+        var query = ""; var shown: List<Page> = list.items.toList(); var turn = 0
+        val note = Ui.text(this, "", 13f, color = Ui.SOFT).apply { setPadding(dp(12), dp(4), dp(12), dp(8)) }
+        val adapter = object : android.widget.BaseAdapter() {
+            override fun getCount() = shown.size
+            override fun getItem(i: Int) = shown[i]
+            override fun getItemId(i: Int) = i.toLong()
+            override fun getView(i: Int, old: View?, parent: ViewGroup): View {
+                val cell = old?.tag as? PageCell ?: PageCell().also { it.view.tag = it; it.onSwipe = { p -> pageDelete(p) } }
+                val p = shown[i]
+                cell.bind(p, under(p))
+                cell.view.setOnClickListener { onOpen(p) }
+                return cell.view
+            }
+        }
+        fun say() { note.text = if (shown.isNotEmpty()) hint else if (query.isNotBlank()) "Nothing matches \u201c${query.trim()}\u201d" else empty }
+        fun refill() {
+            val q = query; val all = list.items.toList(); val my = ++turn
+            Find.pool.execute { val hit = Find.all(all, q); main.post { if (my == turn) { shown = hit; adapter.notifyDataSetChanged(); say() } } }
+        }
+        val view = android.widget.ListView(this).apply {
+            this.adapter = adapter; divider = null; selector = android.graphics.drawable.ColorDrawable(0); isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER; isFastScrollEnabled = shown.size > 200
+        }
+        showSheet(title, action, body = view) { top ->
+            if (list.items.size > 6) top.addView(EditText(this).apply {
+                this.hint = "Search"; isSingleLine = true; textSize = 15f; setTextColor(Ui.TEXT); setHintTextColor(Ui.SOFT); typeface = Ui.typeface(false)
+                background = Ui.chip(this@MainActivity, radiusDp = 23f); setPadding(dp(18), dp(12), dp(18), dp(12))
+                imeOptions = EditorInfo.IME_ACTION_SEARCH or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(6), 0, dp(6), dp(6)) }
+                addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                    override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                    override fun afterTextChanged(e: Editable?) { query = e?.toString() ?: ""; refill() }
+                })
+            })
+            if (list.items.isEmpty()) buddy(top)
+            top.addView(note); say()
+        }
+        pageDelete = { p -> onDelete(p); shown = shown.filter { it !== p }; adapter.notifyDataSetChanged(); say() }
+    }
+    private var pageDelete: (Page) -> Unit = {}
+
+    private fun showParked() = showPages("Later · ${parked.items.size}", parked,
+        "Nothing in Later. Swipe a tab sideways in the tab view to save it here, or let unused tabs move here on their own.",
+        "Tap to reopen · swipe to delete", { "${it.site} · ${ago(it.time)}" },
+        onOpen = { p -> closeSheet(); closeGrid(null); unpark(p) }, onDelete = { parked.remove(it.url) })
 
     // ============================================================ tab grid (Safari-style zoom out)
 
@@ -1620,15 +2038,15 @@ class MainActivity : Activity() {
     /** Snapshot of the page on screen, used for the tab cards. */
     private var lastScrollAt = 0L
 
-    private fun capture(done: (() -> Unit)? = null) {
+    private fun capture(wait: Long = 450, done: (() -> Unit)? = null) {
         if (done == null && android.os.SystemClock.uptimeMillis() - lastScrollAt < 700) {
             main.postDelayed({ if (grid == null) capture() }, 900); return
         }
         val t = active
-        if (t == null || t.url.isBlank() || gecko.session == null || gecko.session !== t.session || homeWrap.visibility == View.VISIBLE) { done?.invoke(); return }
+        if (t == null || t.url.isBlank() || gecko.session == null || gecko.session !== t.session || homeShown) { done?.invoke(); return }
         var finished = false
         val finish = { if (!finished) { finished = true; done?.invoke() } }
-        main.postDelayed({ finish() }, 450)
+        main.postDelayed({ finish() }, wait)
         try {
             gecko.capturePixels().accept({ bmp ->
                 if (bmp != null && (!t.private || t in tabs)) {
@@ -1636,7 +2054,7 @@ class MainActivity : Activity() {
                     val h = (bmp.height * w.toFloat() / bmp.width).toInt().coerceAtLeast(1)
                     val small = android.graphics.Bitmap.createScaledBitmap(bmp, w, h, true)
                     if (small !== bmp) bmp.recycle()   // full-screen captures are ~20 MB on the Fold
-                    t.thumb = small
+                    t.thumb = small; t.thumbAt = android.os.SystemClock.uptimeMillis()
                     if (!t.private) { val f = thumbFile(t); Io.run { f.outputStream().use { small.compress(android.graphics.Bitmap.CompressFormat.WEBP_LOSSY, 70, it) } } }
                 }
                 main.post { finish() }
@@ -1658,6 +2076,27 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Shows a tab's picture on its card, reading it from disk in the background if it isn't in memory. */
+    private fun thumbInto(img: android.widget.ImageView, t: Tab, missing: () -> Unit) {
+        fun put(b: android.graphics.Bitmap) {
+            img.setImageBitmap(b)
+            val s = gridCardW.toFloat() / b.width
+            img.imageMatrix = android.graphics.Matrix().apply { setScale(s, s) }   // top of the page, like Safari
+        }
+        t.thumb?.let { put(it); return }
+        if (t.url.isBlank() || t.private) { missing(); return }
+        val f = thumbFile(t)
+        thumbPool.execute {
+            val b = try { if (f.exists()) android.graphics.BitmapFactory.decodeFile(f.path)?.also { it.prepareToDraw() } else null } catch (_: Throwable) { null }
+            main.post {
+                if (b == null) { missing(); return@post }
+                if (t.thumb == null) t.thumb = b
+                put(b); img.alpha = 0f; img.animate().alpha(1f).setDuration(120).start()
+            }
+        }
+    }
+    private val thumbPool = java.util.concurrent.Executors.newSingleThreadExecutor()
+
     private fun thumbOf(t: Tab): android.graphics.Bitmap? {
         t.thumb?.let { return it }
         if (t.url.isBlank()) return null
@@ -1668,9 +2107,13 @@ class MainActivity : Activity() {
 
     private fun showTabs() {
         if (grid != null) return
+        dropSnack()
         closeSheet(animate = false)
         if (urlField.hasFocus()) hideKeyboard()
-        capture { openGrid() }
+        // a picture from just now is good enough; otherwise take one, but don't keep you waiting for it
+        val t = active
+        if (t?.thumb != null && t.thumbAt > lastScrollAt && android.os.SystemClock.uptimeMillis() - t.thumbAt < 20_000) { openGrid(); capture(); return }
+        capture(wait = 160) { openGrid() }
     }
 
     /** The tab grid's cards and scroller, so a rebuild can slide cards from where they were. */
@@ -1695,11 +2138,14 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Builds the cards for the tabs the current chip and search allow. */
+    /** Rows waiting to be built, by row number. Only what's near the screen is built; the rest follows as you scroll. */
+    private var gridLeft = HashMap<Int, () -> Unit>()
+    private val gridRowH get() = gridThumbH + dp(28) + dp(12)
+
+    /** Lays out a row for every few tabs the current chip and search allow. The cards themselves come from [buildRows]. */
     private fun fillGrid() {
         val box = gridRows ?: return
-        box.removeAllViews(); gridCards.clear(); gridFrames.clear()
-        val cols = gridCols; val gap = dp(12); val cardW = gridCardW; val thumbH = gridThumbH
+        box.removeAllViews(); gridCards.clear(); gridFrames.clear(); gridLeft.clear()
         val shown = gridShown()
         if (shown.isEmpty()) {
             box.addView(Ui.text(this, if (gridQuery.isNotBlank()) "No tabs match \"${gridQuery.trim()}\"" else "No tabs here", 14f, color = Ui.SOFT).apply {
@@ -1707,72 +2153,88 @@ class MainActivity : Activity() {
             }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             return
         }
-        shown.chunked(cols).forEach { chunk ->
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            chunk.forEachIndexed { i, t ->
-                val card = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL; isClickable = true
-                    layoutParams = LinearLayout.LayoutParams(cardW, WRAP_CONTENT).apply {
-                        if (i > 0) marginStart = gap; bottomMargin = gap
-                    }
-                }
-                val frame = FrameLayout(this).apply {
-                    background = android.graphics.drawable.GradientDrawable().apply {
-                        cornerRadius = dp(18).toFloat(); setColor(Ui.theme.glassA or (0xFF shl 24))
-                        setStroke(dp(if (t === active) 3 else 1), if (t === active) Ui.ACCENT else Color.parseColor("#40FFFFFF"))
-                    }
-                    clipToOutline = true
-                    setPadding(dp(if (t === active) 3 else 1), dp(if (t === active) 3 else 1), dp(if (t === active) 3 else 1), dp(if (t === active) 3 else 1))
-                }
-                val img = android.widget.ImageView(this).apply {
-                    scaleType = android.widget.ImageView.ScaleType.MATRIX
-                    clipToOutline = true
-                    outlineProvider = object : android.view.ViewOutlineProvider() {
-                        override fun getOutline(v: View, o: android.graphics.Outline) { o.setRoundRect(0, 0, v.width, v.height, dp(16).toFloat()) }
-                    }
-                }
-                val bmp = thumbOf(t)
-                if (bmp != null) {
-                    img.setImageBitmap(bmp)
-                    img.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
-                        val iv = v as android.widget.ImageView
-                        val s = iv.width.toFloat() / bmp.width
-                        iv.imageMatrix = android.graphics.Matrix().apply { setScale(s, s) } // top-aligned, like Safari
-                    }
-                    frame.addView(img, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-                } else {
-                    val ph = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
-                    ph.addView(Ui.siteBubble(this, t.url.ifBlank { "new" }, 56))
-                    ph.addView(Ui.text(this, if (t.url.isBlank()) "Home" else host(t.url), 13f, color = Ui.SOFT).apply { setPadding(0, dp(8), 0, 0) })
-                    frame.addView(ph, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-                }
-                frame.addView(Ui.text(this, "×", 18f, bold = true).apply {
-                    gravity = Gravity.CENTER
-                    background = android.graphics.drawable.GradientDrawable().apply { shape = android.graphics.drawable.GradientDrawable.OVAL; setColor(Color.parseColor("#B3000000")) }
-                    // switches off like an old TV, then the others slide over to fill the gap
-                    setOnClickListener { CloseFx.run(card) { closeTab(t); afterGridClose() } }
-                }, FrameLayout.LayoutParams(dp(30), dp(30), Gravity.TOP or Gravity.END).apply { setMargins(0, dp(8), dp(8), 0) })
-                card.addView(frame, LinearLayout.LayoutParams(MATCH_PARENT, thumbH))
-                val label = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(4), dp(7), dp(4), 0) }
-                label.addView(Ui.siteBubble(this, t.url.ifBlank { "new" }, 20))
-                label.addView(Ui.text(this, t.label, 13f, bold = t === active).apply {
-                    maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(7), 0, 0, 0)
-                })
-                card.addView(label)
-                card.setOnClickListener { closeGrid(t) }
-                card.setOnLongClickListener { groupMenu(t); true }
-                card.setOnTouchListener(Swipe(card) {
-                    if (t in tabs) {
-                        val park = !t.private && t.url.isNotBlank()
-                        closeTab(t, park = park); toast(if (park) "Moved to Later" else "Closed"); afterGridClose()
-                    }
-                })
-                gridFrames[t.id] = frame
-                gridCards[t.id] = card
-                row.addView(card)
-            }
-            box.addView(row)
+        shown.chunked(gridCols).forEachIndexed { n, chunk ->
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; clipChildren = false; clipToPadding = false }
+            box.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, gridRowH))
+            gridLeft[n] = { chunk.forEachIndexed { i, t -> row.addView(gridCard(t, i)) } }
         }
+        val at = shown.indexOf(active)
+        if (at >= 0) gridLeft.remove(at / gridCols)?.invoke()   // the page you came from flies into this one
+        buildRows()
+    }
+
+    /** Builds the rows on screen and just past it. */
+    private fun buildRows() {
+        if (gridLeft.isEmpty()) return
+        val box = gridRows ?: return
+        val sy = gridScroll?.scrollY ?: 0
+        val h = rootH()
+        val from = (sy - box.top - h / 2) / gridRowH; val to = (sy - box.top + h * 3 / 2) / gridRowH
+        for (n in maxOf(0, from)..to) gridLeft.remove(n)?.invoke()
+    }
+
+    /** Builds what's left a row at a time between frames, so a fast fling doesn't find empty rows. */
+    private val gridIdle = object : Runnable {
+        override fun run() {
+            if (grid == null || gridLeft.isEmpty()) return
+            gridLeft.keys.minOrNull()?.let { gridLeft.remove(it)?.invoke() }
+            main.postDelayed(this, 24)
+        }
+    }
+
+    private fun gridCard(t: Tab, i: Int): View {
+        val on = t === active
+        val edge = dp(if (on) 3 else 1)
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; isClickable = true
+            layoutParams = LinearLayout.LayoutParams(gridCardW, WRAP_CONTENT).apply { if (i > 0) marginStart = dp(12) }
+        }
+        val frame = FrameLayout(this).apply {
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = dp(18).toFloat(); setColor(Ui.theme.glassA or (0xFF shl 24))
+                setStroke(edge, if (on) Ui.ACCENT else Color.parseColor("#40FFFFFF"))
+            }
+            clipToOutline = true; setPadding(edge, edge, edge, edge)
+        }
+        val img = android.widget.ImageView(this).apply {
+            scaleType = android.widget.ImageView.ScaleType.MATRIX; clipToOutline = true
+            outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(v: View, o: android.graphics.Outline) { o.setRoundRect(0, 0, v.width, v.height, dp(16).toFloat()) }
+            }
+        }
+        frame.addView(img, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        thumbInto(img, t) {
+            val ph = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
+            ph.addView(Ui.siteBubble(this, t.url.ifBlank { "new" }, 56, fetch = !t.private))
+            ph.addView(Ui.text(this, if (t.url.isBlank()) "Home" else host(t.url), 13f, color = Ui.SOFT).apply { setPadding(0, dp(8), 0, 0) })
+            frame.addView(ph, 0, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        }
+        // the round × is small, but the area you can tap around it isn't
+        frame.addView(FrameLayout(this).apply {
+            contentDescription = "Close ${t.label}"; isClickable = true
+            addView(Ui.text(this@MainActivity, "×", 18f, bold = true).apply {
+                gravity = Gravity.CENTER; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                background = android.graphics.drawable.GradientDrawable().apply { shape = android.graphics.drawable.GradientDrawable.OVAL; setColor(Color.parseColor("#B3000000")) }
+            }, FrameLayout.LayoutParams(dp(30), dp(30), Gravity.CENTER))
+            // switches off like an old TV, then the others slide over to fill the gap
+            setOnClickListener { CloseFx.run(card) { closeTab(t); afterGridClose(); closedNote(false) } }
+        }, FrameLayout.LayoutParams(dp(46), dp(46), Gravity.TOP or Gravity.END))
+        card.addView(frame, LinearLayout.LayoutParams(MATCH_PARENT, gridThumbH))
+        val label = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(4), dp(6), dp(4), 0) }
+        label.addView(Ui.siteBubble(this, t.url.ifBlank { "new" }, 20))
+        label.addView(Ui.text(this, t.label, 13f, bold = on).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(7), 0, 0, 0) })
+        card.addView(label, LinearLayout.LayoutParams(MATCH_PARENT, dp(28)))
+        card.setOnClickListener { closeGrid(t) }
+        card.setOnLongClickListener { groupMenu(t); true }
+        card.setOnTouchListener(Swipe(card) {
+            if (t in tabs) {
+                val park = !t.private && t.url.isNotBlank()
+                closeTab(t, park = park); afterGridClose(); closedNote(park)
+            }
+        })
+        gridFrames[t.id] = frame
+        gridCards[t.id] = card
+        return card
     }
 
     /** One pill in the chip row. */
@@ -1847,6 +2309,22 @@ class MainActivity : Activity() {
 
     private fun groupsChanged() { saveTabsSoon(); refreshGridChips(); fillGrid() }
 
+    private var gridTitles: LinearLayout? = null
+
+    /** "12 tabs", and a line about how many are from today and how many are gathering dust. */
+    private fun fillGridTitle() {
+        val box = gridTitles ?: return
+        box.removeAllViews()
+        box.addView(Ui.text(this, (if (privacyMode) "🕶 Privacy · " else "") + "${tabs.size} tab${if (tabs.size == 1) "" else "s"}", 26f, bold = true).apply {
+            if (privacyMode) { isClickable = true; setOnClickListener { exitPrivacy(locked = false) } }
+        })
+        val dayStart = java.time.LocalDate.now().atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val today = tabs.count { it.lastUsed >= dayStart }
+        val stale = tabs.count { it.lastUsed < System.currentTimeMillis() - 7 * 86_400_000L }
+        box.addView(Ui.text(this, if (privacyMode) "Tap the title to lock" else
+            listOfNotNull("$today opened today", if (stale > 0) "$stale untouched for a week" else null).joinToString(" · "), 13f, color = Ui.SOFT).apply { setPadding(0, dp(3), 0, 0) })
+    }
+
     private fun openGrid(zoomIn: Boolean = true) {
         if (grid != null) return
         gridCards.clear(); gridFrames.clear()
@@ -1866,15 +2344,8 @@ class MainActivity : Activity() {
         // header: count + a one-line summary, Done on the right
         val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         val titles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        titles.addView(Ui.text(this, (if (privacyMode) "🕶 Privacy · " else "") + "${tabs.size} tab${if (tabs.size == 1) "" else "s"}", 26f, bold = true).apply {
-            if (privacyMode) { isClickable = true; setOnClickListener { exitPrivacy(locked = false) } }
-        })
-        val dayStart = java.util.Calendar.getInstance().apply { set(java.util.Calendar.HOUR_OF_DAY, 0); set(java.util.Calendar.MINUTE, 0); set(java.util.Calendar.SECOND, 0) }.timeInMillis
-        val today = tabs.count { it.lastUsed >= dayStart }
-        val stale = tabs.count { it.lastUsed < System.currentTimeMillis() - 7 * 86_400_000L }
-        val summary = if (privacyMode) "Tap the title to lock" else
-            listOfNotNull("$today opened today", if (stale > 0) "$stale untouched for a week" else null).joinToString(" · ")
-        titles.addView(Ui.text(this, summary, 13f, color = Ui.SOFT).apply { setPadding(0, dp(3), 0, 0) })
+        gridTitles = titles
+        fillGridTitle()
         head.addView(titles, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         head.addView(Ui.text(this, "Done", 14f, bold = true).apply {
             gravity = Gravity.CENTER; setPadding(dp(16), 0, dp(16), 0)
@@ -1894,12 +2365,16 @@ class MainActivity : Activity() {
         val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         col.addView(rows)
         gridRows = rows
-        fillGrid()
         val cardViews = gridFrames
 
-        val scroll = ScrollView(this).apply { addView(col); isVerticalScrollBarEnabled = false }
+        val scroll = ScrollView(this).apply {
+            addView(col); isVerticalScrollBarEnabled = false
+            setOnScrollChangeListener { _, _, _, _, _ -> buildRows() }
+        }
         overlay.addView(scroll, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         gridScroll = scroll
+        fillGrid()
+        main.removeCallbacks(gridIdle); main.postDelayed(gridIdle, 700)
 
         // bottom dock at thumb height: search tabs · Later · New
         val bar = LinearLayout(this).apply {
@@ -1915,7 +2390,7 @@ class MainActivity : Activity() {
             addTextChangedListener(object : android.text.TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
                 override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-                override fun afterTextChanged(s: android.text.Editable?) { gridQuery = s?.toString() ?: ""; fillGrid() }
+                override fun afterTextChanged(s: android.text.Editable?) { gridQuery = s?.toString() ?: ""; gridScroll?.scrollTo(0, 0); fillGrid() }
             })
         }
         bar.addView(search, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
@@ -1923,6 +2398,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER; setPadding(dp(12), 0, dp(12), 0); contentDescription = "Later, ${parked.items.size} tabs"
             background = Ui.chip(this@MainActivity, radiusDp = 22f)
             setOnClickListener { showParked() }; Ui.squish(this)
+            gridLater = this
         }, LinearLayout.LayoutParams(WRAP_CONTENT, dp(44)).apply { marginEnd = dp(8) })
         bar.addView(Ui.text(this, "＋", 20f, bold = true, color = Ui.theme.bg).apply {
             gravity = Gravity.CENTER; contentDescription = "New tab"; setShadowLayer(0f, 0f, 0f, 0)
@@ -2006,19 +2482,18 @@ class MainActivity : Activity() {
         anim.start()
     }
 
-    /** Redraws the tab grid in place: same scroll spot, and cards glide from their old places to their new ones. */
+    /** Updates the open tab page after a tab closed or came back: same scroll spot, and cards glide to their new places. */
     private fun rebuildGrid() {
-        val g = grid ?: return
+        if (grid == null) return
         val before = HashMap<Long, IntArray>()
         gridCards.forEach { (id, v) -> if (v.isAttachedToWindow) before[id] = IntArray(2).also { v.getLocationInWindow(it) } }
-        val sy = gridScroll?.scrollY ?: 0
-        root.removeView(g); grid = null
-        openGrid(zoomIn = false)
+        fillGridTitle(); refreshGridChips(); fillGrid()
+        gridLater?.let { Icons.set(it, "⏸ ${parked.items.size}") }
+        main.removeCallbacks(gridIdle); main.postDelayed(gridIdle, 500)
         val sc = gridScroll ?: return
         sc.viewTreeObserver.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
             override fun onPreDraw(): Boolean {
                 sc.viewTreeObserver.removeOnPreDrawListener(this)
-                sc.scrollTo(0, sy)
                 gridCards.forEach { (id, v) ->
                     val old = before[id] ?: return@forEach
                     val now = IntArray(2).also { v.getLocationInWindow(it) }
@@ -2033,6 +2508,7 @@ class MainActivity : Activity() {
             }
         })
     }
+    private var gridLater: TextView? = null
 
     /** After closing a tab in the tab grid: if no pages are left, go straight home instead of showing one empty "New tab" card. */
     private fun afterGridClose() {
@@ -2047,7 +2523,8 @@ class MainActivity : Activity() {
         if (t != null && t !in tabs) return
         val g = grid ?: return
         grid = null
-        gridFilter = null; gridQuery = ""; gridRows = null; gridChipRow = null
+        gridFilter = null; gridQuery = ""; gridRows = null; gridChipRow = null; gridTitles = null; gridLater = null; gridLeft.clear()
+        main.removeCallbacks(gridIdle)
         if (!animate) { g.animate().cancel(); root.removeView(g); return }
         hideKeyboard()
         tabTransitions.add(g)
@@ -2057,32 +2534,18 @@ class MainActivity : Activity() {
         zoom(g, card, thumbOf(t), out = false) { removeTabTransition(g) }
     }
 
-    private fun showBookmarks() {
-        showSheet("Bookmarks · ${bookmarks.items.size}") { list ->
-            if (bookmarks.items.isEmpty()) list.addView(Ui.text(this, "Tap ☆ in the bar to save a page.", 13f, color = Ui.SOFT).apply { setPadding(dp(12), dp(8), 0, dp(8)) })
-            else list.addView(Ui.text(this, "Swipe to delete", 11.5f, color = Ui.SOFT).apply { setPadding(dp(12), 0, 0, dp(6)) })
-            bookmarks.items.forEach { p ->
-                list.addView(pageRow(Ui.siteBubble(this, p.url, 32), p.label, host(p.url),
-                    onClick = { closeSheet(); load(p.url) },
-                    onSwipe = { bookmarks.remove(p.url); refreshBar(); showBookmarks() }))
-            }
-        }
-    }
+    private fun showBookmarks() = showPages("Bookmarks · ${bookmarks.items.size}", bookmarks,
+        "Tap the bookmark icon in the bar to save a page.", "Swipe to delete", { it.site },
+        onOpen = { p -> closeSheet(); load(p.url) }, onDelete = { bookmarks.remove(it.url); refreshBar() })
 
-    private fun showHistory() {
-        showSheet("History", "Clear" to {
+    private fun showHistory() = showPages("History", history, "Nothing yet.", "Swipe to delete", { "${it.site} · ${ago(it.time)}" },
+        action = "Clear" to {
             AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Clear all history?")
-                .setPositiveButton("Clear") { _, _ -> history.items.clear(); history.save(); closeSheet() }
+                .setPositiveButton("Clear") { _, _ -> history.clear(); SiteIcons.wipe(); closeSheet(); refreshHome() }
                 .setNegativeButton("Cancel", null).show()
-        }) { list ->
-            if (history.items.isEmpty()) list.addView(Ui.text(this, "Nothing yet.", 13f, color = Ui.SOFT).apply { setPadding(dp(12), dp(8), 0, dp(8)) })
-            history.items.take(400).forEach { p ->
-                list.addView(pageRow(null, p.label, "${host(p.url)} · ${ago(p.time)}",
-                    onClick = { closeSheet(); load(p.url) },
-                    onSwipe = { history.remove(p.url) }))
-            }
-        }
-    }
+            Unit
+        },
+        onOpen = { p -> closeSheet(); load(p.url) }, onDelete = { history.remove(it.url) })
 
     // ============================================================ side padding when unfolded (like Eggiku's reader padding)
 
@@ -2115,7 +2578,7 @@ class MainActivity : Activity() {
         (gecko.layoutParams as FrameLayout.LayoutParams).apply { leftMargin = side; rightMargin = if (split) w / 2 + dp(3) else side }
         if (::gecko2.isInitialized) {
             gecko2.visibility = if (split) View.VISIBLE else View.GONE
-            splitBar.visibility = if (split && !(::homeWrap.isInitialized && homeWrap.visibility == View.VISIBLE)) View.VISIBLE else View.GONE
+            splitBar.visibility = if (split && !(homeShown)) View.VISIBLE else View.GONE
             (splitBar.layoutParams as FrameLayout.LayoutParams).topMargin = statusInset + dp(6)
             (gecko2.layoutParams as FrameLayout.LayoutParams).apply { leftMargin = w / 2 + dp(3); topMargin = statusInset }
             gecko2.requestLayout()
@@ -2304,9 +2767,9 @@ class MainActivity : Activity() {
     /** The cable buddy walks in at the bottom-left while a page loads. */
     private fun showBuddy(on: Boolean) {
         if (!::loadBuddy.isInitialized) return
-        val want = on && !(::homeWrap.isInitialized && homeWrap.visibility == View.VISIBLE) && !fullscreen && sheet == null
+        val want = on && !(homeShown) && !fullscreen && sheet == null
         val lp = loadBuddy.layoutParams as FrameLayout.LayoutParams
-        lp.bottomMargin = bottomInset + dp(68); lp.leftMargin = dp(10)
+        lp.bottomMargin = clearOfBar(dp(70)); lp.leftMargin = dp(10)
         if (want && loadBuddy.visibility != View.VISIBLE) {
             loadBuddy.visibility = View.VISIBLE; loadBuddy.translationX = -dp(60).toFloat()
             loadBuddy.animate().alpha(1f).translationX(0f).setStartDelay(0).setDuration(320).setInterpolator(Ui.softBounce).start()
@@ -2534,16 +2997,19 @@ class MainActivity : Activity() {
         val scrim = menuLayer("#A6000000")
         val w = root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
         val h = root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
-        val cx = w / 2f
-        val cy = h - bottomInset - dp(37).toFloat()
         val radius = minOf(dp(150), w / 2 - dp(46)).toFloat()
+        // fans out from the bar: upwards when it's low on the screen, downwards when it's high
+        val up = if (spot.low) 1f else -1f
+        val reach = radius + dp(96)
+        val cx = (spot.x * w).coerceIn(minOf(radius + dp(46), w / 2f), maxOf(w - radius - dp(46), w / 2f))
+        val cy = (barTop() + dp(BAR_H) / 2f).let { if (spot.low) it.coerceAtLeast(statusInset + reach) else it.coerceAtMost(h - navInset - reach) }
         val orb = dp(60); val cell = dp(86)
         val acts = arcActions()
         arcOrbs.clear()
         acts.forEachIndexed { i, (icon, label, act) ->
             val ang = Math.toRadians(166.0 - i * (152.0 / (acts.size - 1)))
             val x = cx + radius * Math.cos(ang).toFloat()
-            val y = cy - radius * Math.sin(ang).toFloat() - dp(18)
+            val y = cy - up * radius * Math.sin(ang).toFloat() - up * dp(18)
             val col = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; isClickable = true
                 setOnClickListener { act() }
@@ -2568,11 +3034,14 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER; background = Ui.selectedChip(this@MainActivity); setPadding(dp(18), dp(10), dp(18), dp(10))
             setOnClickListener { toggleEngine(); text = prefs.engineName }
             Ui.squish(this)
-        }, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
-            topMargin = (cy - radius * 0.62f).toInt()
+            addOnLayoutChangeListener { v, l, _, r, _, _, _, _, _ -> v.translationX = cx - (r - l) / 2f }
+        }, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.LEFT).apply {
+            topMargin = (if (spot.low) cy - radius * 0.62f else cy + radius * 0.62f - dp(40)).toInt()
         })
-        scrim.addView(Ui.text(this, "Slide to an action and let go · or tap", 12f, color = Ui.SOFT).apply { gravity = Gravity.CENTER },
-            FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP).apply { topMargin = (cy - radius - dp(84)).toInt().coerceAtLeast(statusInset) })
+        scrim.addView(Ui.text(this, "Slide to an action and let go · or tap", 12f, color = Ui.SOFT).apply {
+                addOnLayoutChangeListener { v, l, _, r, _, _, _, _, _ -> v.translationX = (cx - (r - l) / 2f).coerceIn(dp(8).toFloat(), maxOf(dp(8), w - (r - l) - dp(8)).toFloat()) }
+            },
+            FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.LEFT).apply { topMargin = (if (spot.low) cy - radius - dp(84) else cy + radius + dp(66)).toInt().coerceIn(statusInset, h - navInset - dp(30)) })
         // the bubble becomes a close button
         val close = Ui.text(this, "✕", 24f, bold = true, color = Color.BLACK).apply {
             gravity = Gravity.CENTER; background = Ui.chip(this@MainActivity, Ui.ACCENT, 36f); elevation = dp(10).toFloat()
@@ -2595,20 +3064,21 @@ class MainActivity : Activity() {
             background = Ui.glass(this@MainActivity, 26f, 0xFA)
             setPadding(dp(8), dp(8), dp(8), dp(8)); isClickable = true
             elevation = dp(16).toFloat()
-            maxHeight = (h - statusInset - bottomInset - dp(96)).coerceAtLeast(dp(240))
+            maxHeight = (if (spot.low) barTop() - statusInset - dp(24) else h - navInset - barTop() - dp(BAR_H) - dp(24)).toInt().coerceAtLeast(dp(240))
         }
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         fillMenu(list, perRow = 4)
         panel.addView(ScrollView(this).apply { addView(list); isVerticalScrollBarEnabled = false },
             LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        val side = ((w - barWidth()) / 2).coerceAtLeast(0) + dp(8)
-        scrim.addView(panel, FrameLayout.LayoutParams(minOf(w - dp(24), dp(340)), WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply {
-            bottomMargin = bottomInset + dp(10) + dp(54) + dp(8); marginEnd = side
+        val barEnd = BarMath.left(spot, barRoom(lastIme), barWidth()) + barWidth()
+        scrim.addView(panel, FrameLayout.LayoutParams(minOf(w - dp(24), dp(340)), WRAP_CONTENT, (if (spot.low) Gravity.BOTTOM else Gravity.TOP) or Gravity.RIGHT).apply {
+            if (spot.low) bottomMargin = (h - barTop()).toInt() + dp(8) else topMargin = barTop().toInt() + dp(BAR_H) + dp(8)
+            rightMargin = (w - barEnd).toInt() + dp(8)
         })
         if (animate) {
             panel.alpha = 0f; panel.scaleX = 0.85f; panel.scaleY = 0.85f
             panel.post {
-                panel.pivotX = panel.width.toFloat(); panel.pivotY = panel.height.toFloat()
+                panel.pivotX = panel.width.toFloat(); panel.pivotY = if (spot.low) panel.height.toFloat() else 0f
                 panel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(260).setInterpolator(Ui.softBounce).withLayer().start()
             }
         }
@@ -2678,6 +3148,8 @@ class MainActivity : Activity() {
         val acts = ArrayList<Triple<String, String, () -> Unit>>()
         acts += Triple("＋", "New tab") { closeSheet(); newTab("", select = true); Unit }
         acts += Triple("⧉", "Tabs") { showTabs(); Unit }
+        if (page) acts += Triple("✕", "Close tab") { closeSheet(animate = false); closeTabOnScreen(t!!) { closedNote(false) }; Unit }
+        if (closed.isNotEmpty() && !privacyMode) acts += Triple("↺", "Reopen tab") { closeSheet(); reopenClosed(); Unit }
         if (page) {
             acts += Triple("⌕", "Find") { closeSheet(); startFind(); Unit }
             acts += Triple("▭", if (t!!.desktop) "Mobile" else "Desktop") { closeSheet(); toggleDesktop(t); Unit }
@@ -2687,7 +3159,7 @@ class MainActivity : Activity() {
             acts += Triple("📥", "Offline") { saveOffline(t!!); Unit }
             acts += Triple("⎘", "Copy link") { closeSheet(); copy(t!!.url); Unit }
             acts += Triple("⎙", "PDF") { closeSheet(); savePdf(t); Unit }
-            acts += Triple("⌂", "Home screen") { closeSheet(); addShortcut(t); Unit }
+            acts += Triple("⌂", "Shortcut") { closeSheet(); addShortcut(t); Unit }
             if (root.width >= dp(560)) acts += Triple("◫", if (splitTab != null) "End split" else "Split") { if (splitTab != null) { closeSheet(); exitSplit() } else pickSplit() }
         }
         acts += Triple("☆", "Bookmarks") { showBookmarks(); Unit }
@@ -2811,7 +3283,7 @@ class MainActivity : Activity() {
         attach(t, s)
         if (open) s.open(runtime)
         if (focus) main.post { if (t in tabs && t.session === s) { closeSheet(); select(t) } }
-        else { refreshTabPill(); saveTabsSoon() }
+        else { refreshTabCount(); saveTabsSoon() }
         return s
     }
 
@@ -3022,7 +3494,7 @@ class MainActivity : Activity() {
                     if (t != null && siteHost.isNotBlank() && site(t, "text") > 0) "$siteHost ${site(t, "text")}%" else "", "side padding ${prefs.unfoldedPad}%")
                     .filter { it.isNotBlank() }.joinToString(" · ")
             },
-            Cat("tabs", "⧉", Color.parseColor("#A0703A"), "Tabs & reminders", "tabs later parked reminders remind offline saved auto park") {
+            Cat("tabs", "⧉", Color.parseColor("#A0703A"), "Bar, tabs & reminders", "tabs later parked reminders remind offline saved auto park bar position move address bar top bottom") {
                 val r = Reminders.all(this).size
                 "Later after " + (if (prefs.autoParkDays == 0) "never" else "${prefs.autoParkDays} days") + " · $r reminder${if (r == 1) "" else "s"} · ${parked.items.size} in Later"
             },
@@ -3204,6 +3676,10 @@ class MainActivity : Activity() {
                     list.addView(chips(listOf("16" to "Small", "19" to "Normal", "22" to "Large", "26" to "Huge"), prefs.readerSize.toString()) { prefs.readerSize = it.toInt(); again() })
                 }
                 "tabs" -> {
+                    section(list, "WHERE THE BAR SITS")
+                    val at = when { spot.x != 0.5f -> ""; spot.y == 1f -> "low"; spot.y == 0f -> "high"; else -> "" }
+                    list.addView(chips(listOf("low" to "Bottom", "high" to "Top"), at) { tucked = false; moveBarTo(BarSpot(0.5f, if (it == "high") 0f else 1f)); again() })
+                    list.addView(Ui.text(this, "Or hold the bar and drag it anywhere. It remembers one spot for folded and one for unfolded. Swipe it sideways to change tabs.", 12f, color = Ui.SOFT).apply { setPadding(dp(14), 0, dp(14), dp(6)) })
                     section(list, "MOVE UNUSED TABS TO LATER AFTER")
                     list.addView(chips(listOf("3" to "3 days", "7" to "7 days", "14" to "14 days", "30" to "30 days", "0" to "Never"),
                         prefs.autoParkDays.toString()) { prefs.autoParkDays = it.toInt(); again() })
@@ -3293,12 +3769,16 @@ class MainActivity : Activity() {
 
     /** Re-applies the current theme to the always-visible pieces. */
     private fun skin() {
+        topAnim?.cancel(); topNow = Ui.theme.bg
         root.setBackgroundColor(Ui.theme.bg)
         window.decorView.setBackgroundColor(Ui.theme.bg)
-        tabPill.background = Ui.glass(this, 21f, 0xF0)
+        tabsNum.background = android.graphics.drawable.GradientDrawable().apply {
+            cornerRadius = Ui.dp(this@MainActivity, if (Ui.style.corners == "sharp") 3f else 7.5f); setColor(Color.TRANSPARENT); setStroke(dp(2), Ui.TEXT)
+        }
+        tabsNum.typeface = Ui.typeface(true)
         suggestScroll.background = Ui.glass(this, 24f, 0xF8)
         barFull.background = Ui.glass(this, 27f, 0xF4)
-        barMini.background = Ui.glass(this, 15f, 0xF2)
+        barMini.background = Ui.glass(this, 17f, 0xF2)
         findBar.background = Ui.glass(this, 27f, 0xF4)
         findField.typeface = Ui.typeface(false)
         progress.setBackgroundColor(Ui.ACCENT)
@@ -3339,7 +3819,7 @@ class MainActivity : Activity() {
     private fun savedTheme() = Themes.byId(prefs.themeId)
 
     /** Repaints the always-visible parts (bar, tab pill, home) in the current theme and style. */
-    private fun reskin() { skin(); refreshBar(); refreshTabPill(); refreshHome() }
+    private fun reskin() { skin(); paintTop(); refreshBar(); refreshTabCount(); refreshHome(force = true) }
 
     private fun openLook(tab: String = "themes", animate: Boolean = true) {
         closeSheet(animate = false)
@@ -3957,28 +4437,34 @@ class MainActivity : Activity() {
     private var jumpOpen = false
 
     private fun showHome(on: Boolean) {
-        if (on && homeWrap.visibility != View.VISIBLE) jumpOpen = false
+        val was = homeShown
+        homeShown = on
+        if (on && !was) jumpOpen = false
         gecko.visibility = if (on) View.INVISIBLE else View.VISIBLE
         main.removeCallbacks(bgTick)
         if (on) {
             refreshHome()
-            if (homeWrap.visibility != View.VISIBLE) {
-                homeWrap.visibility = View.VISIBLE; homeWrap.alpha = 0f
+            if (!was) {
+                if (homeWrap.visibility != View.VISIBLE) { homeWrap.visibility = View.VISIBLE; homeWrap.alpha = 0f }
                 homeWrap.animate().alpha(1f).setDuration(200).withLayer().start()
                 nextBackground(animate = false)
             } else scheduleBg()
         } else {
-            homeWrap.visibility = View.GONE
+            if (was) homeWrap.animate().alpha(0f).setDuration(130).withLayer()
+                .withEndAction { if (!homeShown) homeWrap.visibility = View.GONE }.start()
             if (glanceShown) { glanceShown = false; glance?.visibility = View.GONE; home.translationX = 0f; home.alpha = 1f }
         }
     }
+
+    /** The home screen is what you're looking at (it may still be fading out when this turns false). */
+    private var homeShown = false
 
     // ---- home background: your photos (rotating), a theme glow, or plain
     private val bgDir get() = File(filesDir, "home_bg").apply { mkdirs() }
     private fun bgPhotos() = (bgDir.listFiles()?.filter { it.name.endsWith(".jpg") } ?: emptyList()).sortedBy { it.name }
 
     private fun refreshHomeBackground() {
-        if (homeWrap.visibility == View.VISIBLE) nextBackground(false) else applyHomeBackground()
+        if (homeShown) nextBackground(false) else applyHomeBackground()
         scheduleBg()
     }
 
@@ -4032,7 +4518,7 @@ class MainActivity : Activity() {
     private fun scheduleBg() {
         main.removeCallbacks(bgTick)
         val secs = prefs.bgInterval
-        if (secs > 0 && !privacyMode && liveHomeBg == "photos" && bgPhotos().size > 1 && homeWrap.visibility == View.VISIBLE)
+        if (secs > 0 && !privacyMode && liveHomeBg == "photos" && bgPhotos().size > 1 && homeShown)
             main.postDelayed(bgTick, secs * 1000L)
     }
 
@@ -4124,7 +4610,7 @@ class MainActivity : Activity() {
                                 val r = rotated(full, 90)
                                 f.outputStream().use { r.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, it) }
                             } catch (_: Throwable) { }
-                            main.post { showPhotoManager(); if (homeWrap.visibility == View.VISIBLE) { bgIndex = (bgIndex - 1 + bgPhotos().size) % maxOf(1, bgPhotos().size); nextBackground(false) } }
+                            main.post { showPhotoManager(); if (homeShown) { bgIndex = (bgIndex - 1 + bgPhotos().size) % maxOf(1, bgPhotos().size); nextBackground(false) } }
                         }.start()
                     }
                     val fo = photoFocus(f.name)
@@ -4198,10 +4684,38 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    private fun refreshHome() {
+    /** The home screen's sites and recent pages. Working these out means going through your whole history, so it happens off the main thread. */
+    private class HomeData(val at: Int, val recent: List<Page>, val sites: List<Page>)
+    private var homeData = HomeData(-1, emptyList(), emptyList())
+    private var homeKey = ""
+    private var homeBusy = -1
+
+    private fun loadHomeData() {
+        val at = history.version * 31 + bookmarks.version
+        if (homeData.at == at || homeBusy == at) return
+        homeBusy = at
+        val past = history.items.take(3000); val marks = bookmarks.items.take(60)
+        Find.pool.execute {
+            val recent = past.asSequence().filter { !it.url.contains("/search?") }.distinctBy { it.site }.take(8).toList()
+            val marked = marks.mapTo(HashSet()) { it.site }
+            val most = past.groupBy { it.site }.filterKeys { it !in marked && it.isNotBlank() }.entries.sortedByDescending { it.value.size }.take(8)
+                .map { (h, pages) -> Page("https://${plainHost(pages.first().url) ?: h}/", h) }
+            val sites = (marks + most).distinctBy { it.site }.take(8)
+            main.post { if (homeBusy == at) homeBusy = -1; homeData = HomeData(at, recent, sites); if (homeShown) refreshHome() }
+        }
+    }
+
+    private fun refreshHome(force: Boolean = false) {
         if (!::homeCol.isInitialized) return
+        loadHomeData()
+        val w = rootW()
+        val recent = homeData.recent; val allSites = homeData.sites
+        // nothing on it would look different: leave it as it is, so a new tab is instant
+        val key = listOf(w, Ui.theme, Ui.style, privacyMode, jumpOpen, java.time.LocalDate.now(), parked.items.size, allSites.map { it.url },
+            recent.map { it.url }, if (jumpOpen) System.currentTimeMillis() / 60_000 else 0).hashCode().toString()
+        if (!force && key == homeKey && homeCol.childCount > 0) return
+        homeKey = key
         homeCol.removeAllViews()
-        val w = root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
         val colW = minOf(w - dp(32), dp(720))
         fun add(v: View, top: Int = 0) = homeCol.addView(v, LinearLayout.LayoutParams(colW, WRAP_CONTENT).apply { topMargin = top; gravity = Gravity.CENTER_HORIZONTAL })
 
@@ -4225,7 +4739,6 @@ class MainActivity : Activity() {
         val bottom = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
         // ---- jump back in: page cards
-        val recent = history.items.asSequence().filter { !it.url.contains("/search?") }.distinctBy { host(it.url) }.take(8).toList()
         if (recent.isNotEmpty()) {
             val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(6), 0, dp(2), dp(10)) }
             val jumpLabel = Ui.text(this, (if (jumpOpen) "▾  " else "▸  ") + "JUMP BACK IN · ${recent.size}", 12.5f, bold = true, color = Ui.LABEL).apply {
@@ -4241,7 +4754,7 @@ class MainActivity : Activity() {
             val wide = colW >= dp(520)
             val cardW = if (wide) (colW - dp(24)) / 3 else ((colW - dp(12)) / 2.25f).toInt()
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            recent.forEachIndexed { i, p ->
+            fun cards() { if (row.childCount == 0) recent.forEachIndexed { i, p ->
                 val card = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL; isClickable = true
                     background = Ui.glass(this@MainActivity, 22f, 0xF0); clipToOutline = true
@@ -4249,22 +4762,20 @@ class MainActivity : Activity() {
                     setOnClickListener { load(p.url) }
                 }
                 val thumbH = dp(104)
-                val tf = File(thumbDir, "t${(p.url.hashCode().toLong() and 0xffffffffL)}.webp")
-                val bmp = if (tf.exists()) try { android.graphics.BitmapFactory.decodeFile(tf.path) } catch (_: Throwable) { null } else null
-                if (bmp != null) {
-                    card.addView(android.widget.ImageView(this).apply {
-                        scaleType = android.widget.ImageView.ScaleType.MATRIX; setImageBitmap(bmp)
-                        addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
-                            val s = v.width.toFloat() / bmp.width
-                            (v as android.widget.ImageView).imageMatrix = android.graphics.Matrix().apply { setScale(s, s) }
-                        }
-                    }, LinearLayout.LayoutParams(MATCH_PARENT, thumbH))
-                } else {
-                    val ph = LinearLayout(this).apply {
-                        gravity = Gravity.CENTER; setBackgroundColor(Theme.blend(Ui.theme.glassA, Ui.theme.accent, 0.18f))
+                val pic = FrameLayout(this).apply { setBackgroundColor(Theme.blend(Ui.theme.glassA, Ui.theme.accent, 0.18f)) }
+                card.addView(pic, LinearLayout.LayoutParams(MATCH_PARENT, thumbH))
+                val f = File(thumbDir, "t${(p.url.hashCode().toLong() and 0xffffffffL)}.webp")
+                thumbPool.execute {
+                    val bmp = try { if (f.exists()) android.graphics.BitmapFactory.decodeFile(f.path) else null } catch (_: Throwable) { null }
+                    main.post {
+                        if (bmp == null) pic.addView(Ui.siteBubble(this, p.url, 48, fetch = true), FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER))
+                        else pic.addView(android.widget.ImageView(this).apply {
+                            scaleType = android.widget.ImageView.ScaleType.MATRIX; setImageBitmap(bmp)
+                            val s = cardW.toFloat() / bmp.width
+                            imageMatrix = android.graphics.Matrix().apply { setScale(s, s) }
+                            alpha = 0f; animate().alpha(1f).setDuration(140).start()
+                        }, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
                     }
-                    ph.addView(Ui.siteBubble(this, p.url, 48))
-                    card.addView(ph, LinearLayout.LayoutParams(MATCH_PARENT, thumbH))
                 }
                 val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(9), dp(12), dp(11)) }
                 info.addView(Ui.text(this, p.label, 14.5f, bold = true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
@@ -4272,12 +4783,14 @@ class MainActivity : Activity() {
                 card.addView(info)
                 Ui.squish(card)
                 row.addView(card)
-            }
+            } }
+            if (jumpOpen) cards()
             val hs = android.widget.HorizontalScrollView(this).apply { addView(row); isHorizontalScrollBarEnabled = false; clipToPadding = false }
             cardsRow = hs
             hs.visibility = if (jumpOpen) View.VISIBLE else View.GONE
             jumpLabel.setOnClickListener {
                 jumpOpen = !jumpOpen
+                if (jumpOpen) cards()
                 jumpLabel.text = (if (jumpOpen) "▾  " else "▸  ") + "JUMP BACK IN · ${recent.size}"
                 TransitionManager.beginDelayedTransition(homeWrap, ChangeBounds().apply { duration = 260; interpolator = Ui.softBounce })
                 hs.visibility = if (jumpOpen) View.VISIBLE else View.GONE
@@ -4287,12 +4800,7 @@ class MainActivity : Activity() {
 
         // ---- shortcuts: one row of circles
         val perRow = if (colW >= dp(520)) 6 else 5
-        val bookmarked = bookmarks.items.map { host(it.url) }.toSet()
-        val most = history.items.take(3000).groupBy { host(it.url) }
-            .filterKeys { it !in bookmarked && it.isNotBlank() }
-            .entries.sortedByDescending { it.value.size }
-            .map { (h, pages) -> Page("https://${Uri.parse(pages.first().url).host ?: h}/", h) }
-        val sites = (bookmarks.items + most).distinctBy { host(it.url) }.take(perRow - 1)
+        val sites = allSites.take(perRow - 1)
         val strip = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; background = Ui.glass(this@MainActivity, 26f, 0xEC)
             setPadding(dp(6), dp(14), dp(6), dp(12))
@@ -4303,7 +4811,7 @@ class MainActivity : Activity() {
                 layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
                 setOnClickListener { load(p.url) }
             }
-            cell.addView(Ui.siteBubble(this, p.url, 50))
+            cell.addView(Ui.siteBubble(this, p.url, 50, fetch = true))
             cell.addView(Ui.text(this, host(p.url).substringBefore('.').take(12), 12f, color = Ui.SOFT).apply {
                 gravity = Gravity.CENTER; maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(2), dp(6), dp(2), 0)
             })
@@ -4697,9 +5205,8 @@ class MainActivity : Activity() {
             elevation = dp(12).toFloat()
             if (animate) { alpha = 0f; translationY = dp(12).toFloat() }
         }
-        val barH = if (barHolder.visibility == View.VISIBLE) (barHolder.layoutParams as FrameLayout.LayoutParams).height.coerceAtLeast(0) else 0
         root.addView(strip, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
-            bottomMargin = bottomInset + dp(10) + barH + dp(8)
+            bottomMargin = clearOfBar(dp(50))
             leftMargin = dp(10); rightMargin = dp(10)
         })
         if (animate) strip.animate().alpha(1f).translationY(0f).setDuration(220).setInterpolator(Ui.softBounce).start()
@@ -4829,8 +5336,8 @@ class MainActivity : Activity() {
     private fun startFind() {
         val t = active ?: return
         if (t.session == null) return
-        setMinimized(false)
-        barFull.visibility = View.GONE; barMini.visibility = View.GONE; findBar.visibility = View.VISIBLE
+        tucked = false; minimized = false; settleBar()
+        barFull.visibility = View.INVISIBLE; findBar.visibility = View.VISIBLE
         findField.setText(""); findCount.text = ""
         findField.requestFocus()
         getSystemService(InputMethodManager::class.java).showSoftInput(findField, InputMethodManager.SHOW_IMPLICIT)
@@ -4853,7 +5360,7 @@ class MainActivity : Activity() {
     private fun closeFind() {
         active?.session?.finder?.clear()
         getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(findField.windowToken, 0)
-        findBar.visibility = View.GONE; barFull.visibility = View.VISIBLE; minimized = false
+        findBar.visibility = View.GONE; barFull.visibility = View.VISIBLE
     }
 
     // ---- add to home screen
@@ -4919,29 +5426,34 @@ class MainActivity : Activity() {
     private fun showContextMenu(t: Tab, el: GeckoSession.ContentDelegate.ContextElement) {
         val link = el.linkUri
         val src = el.srcUri
-        val items = ArrayList<Pair<String, () -> Unit>>()
+        val items = ArrayList<Triple<String, String, () -> Unit>>()
         if (link != null) {
-            items += "Open in new tab" to { newTab(link, select = true); Unit }
-            items += "Open in background" to { newTab(link, select = false); toast("Opened in background") }
-            items += "Copy link" to { copy(link) }
-            items += "Share link" to { share(link) }
-            items += "Bookmark link" to { bookmarks.addFront(Page(link, el.linkText ?: el.title ?: "")); toast("Bookmarked") }
+            items += Triple("＋", "Open in new tab") { newTab(link, select = true); Unit }
+            items += Triple("⧉", "Open in background") { val nt = newTab(link, select = false); snack("Opened in the background", "Switch" to { select(nt) }) }
+            if (rootW() >= dp(560) && splitTab == null) items += Triple("◫", "Open next to this page") { enterSplit(newTab(link, select = false)) }
+            if (!t.private) items += Triple("⏸", "Save to Later") { parked.addFront(Page(link, el.linkText ?: el.title ?: "")); snack("Saved to Later") }
+            items += Triple("☆", "Bookmark link") { bookmarks.addFront(Page(link, el.linkText ?: el.title ?: "")); snack("Bookmarked") }
+            items += Triple("⎘", "Copy link") { copy(link) }
+            items += Triple("⇪", "Share link") { share(link) }
         }
         if (src != null && el.type == GeckoSession.ContentDelegate.ContextElement.TYPE_IMAGE) {
-            items += "Open image in new tab" to { newTab(src, select = true); Unit }
-            items += "Download image" to { Downloads.url(this, src) }
-            items += "Copy image link" to { copy(src) }
+            items += Triple("🖼", "Open image in new tab") { newTab(src, select = true); Unit }
+            items += Triple("⇩", "Download image") { Downloads.url(this, src) }
+            items += Triple("⎘", "Copy image link") { copy(src) }
         }
         if (items.isEmpty()) return
-        val title = link ?: src ?: ""
-        val d = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle(title.take(120))
-            .setItems(items.map { it.first }.toTypedArray()) { _, i -> if (t in tabs) items[i].second() }
-            .create()
-        d.window?.setBackgroundDrawable(Ui.glass(this, 26f, 0xF2))
-        showPageDialog(d)
+        root.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        val name = el.linkText?.trim()?.takeIf { it.isNotBlank() && it.length < 80 } ?: el.title?.trim()?.takeIf { it.isNotBlank() } ?: host(link ?: src ?: "")
+        showSheet(name.take(60)) { list ->
+            list.addView(Ui.text(this, (link ?: src ?: "").take(200), 12.5f, color = Ui.SOFT).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(12), 0, dp(12), dp(8)) })
+            items.forEach { (icon, label, act) ->
+                val r = pageRow(Ui.text(this, icon, 18f, bold = true).apply { gravity = Gravity.CENTER; layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)) },
+                    label, "", onClick = { closeSheet(); if (t in tabs) act() }, onSwipe = null)
+                r.minimumHeight = dp(48)
+                list.addView(r)
+            }
+        }
     }
-
 
     // ============================================================ import / updates / helpers
 

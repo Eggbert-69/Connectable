@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Connectable autofill",
-  "version": "1.0",
+  "version": "1.2",
   "browser_specific_settings": { "gecko": { "id": "filler@connectable.egg" } },
   "permissions": ["nativeMessaging", "geckoViewAddons", "nativeMessagingFromContent"],
   "content_scripts": [

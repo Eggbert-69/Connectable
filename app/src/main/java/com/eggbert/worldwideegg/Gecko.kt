@@ -78,6 +78,9 @@ object Gecko {
     /** Installs or removes uBlock Origin and Dark Reader to match the settings. */
     fun syncExtensions(c: Context) {
         val prefs = Prefs(c)
+        // looking for add-on updates once a day is plenty; it used to happen every time the app opened
+        val updates = System.currentTimeMillis() - prefs.addonCheck > 20 * 3_600_000L
+        if (updates) prefs.addonCheck = System.currentTimeMillis()
         val ctl = runtime(c).webExtensionController
         ctl.list().accept({ list ->
             fun sync(id: String, url: String, want: Boolean, done: (Boolean) -> Unit) {
@@ -85,7 +88,7 @@ object Gecko {
                 when {
                     want && ext == null -> run { if (id == CONSENT_ID) Extensions.expectingConsent = true; ctl.install(url) }.accept({ done(true) }, { e -> Log.w("Connectable", "install $id failed", e) })
                     !want && ext != null -> ctl.uninstall(ext).accept({ done(false) }, { })
-                    want && ext != null -> { done(true); ctl.update(ext) }
+                    want && ext != null -> { done(true); if (updates) ctl.update(ext) }
                     else -> done(false)
                 }
             }
@@ -130,8 +133,25 @@ class Tab(var url: String, var title: String = "", var lastUsed: Long = System.c
     var desktop = false
     var parentId: Long = -1
     var lastScrollY = 0
-    var stateJson: String? = null
+    /** The page's saved state (back list, scroll spot). Turned into text only when tabs are written to disk, off the main thread. */
+    @Volatile var state: GeckoSession.SessionState? = null
+        set(v) { field = v; if (v == null) saved = null }
+    @Volatile private var saved: String? = null
+    @Volatile private var savedFrom: GeckoSession.SessionState? = null
+    var stateJson: String?
+        get() {
+            val s = state ?: return saved
+            if (s !== savedFrom) { saved = try { s.toString() } catch (_: Throwable) { saved }; savedFrom = s }
+            return saved
+        }
+        set(v) { state = null; saved = v; savedFrom = null }
     var thumb: android.graphics.Bitmap? = null
+    /** When [thumb] was taken (uptime), so the tab page knows if it's still what the page looks like. */
+    var thumbAt = 0L
+    /** The colour at the top of the page, for the strip behind the clock. */
+    var topColor: Int? = null
+    /** Its page is loading again after being let go, and hasn't drawn yet. */
+    var reviving = false
     var private = false
     val privateSiteChoices = HashMap<Pair<String, String>, Int>()
     var secure = true

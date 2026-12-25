@@ -272,8 +272,8 @@ object Ui {
         setShadowLayer(5f, 0f, 1f, Color.parseColor("#80000000"))
     }
 
-    /** Little coloured letter bubble standing in for a site icon. */
-    fun siteBubble(c: Context, url: String, sizeDp: Int): TextView {
+    /** The site's own icon in a circle, or a coloured letter until there is one. [fetch] goes and gets it if it's missing. */
+    fun siteBubble(c: Context, url: String, sizeDp: Int, fetch: Boolean = false): TextView {
         val h = host(url)
         val letter = h.firstOrNull { it.isLetterOrDigit() }?.uppercaseChar()?.toString() ?: "•"
         val hues = intArrayOf(0xFFB5643C.toInt(), 0xFF8A6A2E.toInt(), 0xFF5F7A3E.toInt(), 0xFF3E6F6A.toInt(),
@@ -287,6 +287,7 @@ object Ui {
             }
             val px = dpi(c, sizeDp)
             layoutParams = LinearLayout.LayoutParams(px, px)
+            SiteIcons.into(this, h, fetch)
         }
     }
 

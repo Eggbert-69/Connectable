@@ -18,6 +18,9 @@ object Downloads {
 
     private val main = Handler(Looper.getMainLooper())
 
+    /** Told when a file has landed, with a way to open it. */
+    var onSaved: ((name: String, open: android.content.Intent) -> Unit)? = null
+
     fun save(c: Context, r: WebResponse) {
         val headers = r.headers
         val disp = headers.entries.firstOrNull { it.key.equals("content-disposition", true) }?.value
@@ -38,7 +41,10 @@ object Downloads {
                 resolver.openOutputStream(uri)?.use { out -> body.use { it.copyTo(out, 64 * 1024) } }
                 values.clear(); values.put(MediaStore.Downloads.IS_PENDING, 0)
                 resolver.update(uri, values, null, null)
-                toast(c, "Saved $name to Downloads")
+                val done = onSaved
+                val kind = resolver.getType(uri) ?: type ?: "*/*"
+                if (done == null) toast(c, "Saved $name to Downloads")
+                else main.post { done(name, android.content.Intent(android.content.Intent.ACTION_VIEW).setDataAndType(uri, kind).addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)) }
             } catch (e: Exception) {
                 toast(c, "Download failed: ${e.message}")
             }

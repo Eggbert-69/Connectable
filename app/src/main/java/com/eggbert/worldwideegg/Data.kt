@@ -23,21 +23,73 @@ object Io {
 
 data class Page(val url: String, val title: String, val time: Long = System.currentTimeMillis()) {
     fun json(): JSONObject = JSONObject().put("u", url).put("t", title).put("ts", time)
-    val label: String get() = title.ifBlank { host(url) }
+    val label: String get() = title.ifBlank { site }
+
+    // worked out once and kept: lists of thousands of pages ask for these on every search
+    @Volatile private var siteOnce: String? = null
+    @Volatile private var keyOnce: String? = null
+    /** The site, without www. */
+    val site: String get() = siteOnce ?: host(url).also { siteOnce = it }
+    /** What searches look through: title, then address, in lower case. */
+    val key: String get() = keyOnce ?: (title + "\n" + url.substringAfter("://")).lowercase().also { keyOnce = it }
 
     companion object {
         fun of(o: JSONObject) = Page(o.optString("u"), o.optString("t"), o.optLong("ts"))
     }
 }
 
-fun host(url: String): String = try {
-    (Uri.parse(url).host ?: url).removePrefix("www.").removePrefix("m.")
-} catch (_: Exception) { url }
+fun host(url: String): String = (plainHost(url) ?: try { Uri.parse(url).host } catch (_: Exception) { null } ?: url)
+    .removePrefix("www.").removePrefix("m.")
 
-/** Simple JSON-file backed lists. Everything stays on the phone. */
-class PageList(context: Context, name: String, private val max: Int) {
+/** The host of an ordinary web address, without Uri's cost. Null = not that simple, let Uri work it out. */
+internal fun plainHost(url: String): String? {
+    val start = when { url.startsWith("https://") -> 8; url.startsWith("http://") -> 7; else -> return null }
+    var i = start
+    while (i < url.length) {
+        val c = url[i]
+        if (c == '/' || c == '?' || c == '#' || c == ':') break
+        if (c == '@' || c == '[' || c == '%' || c == '\\') return null
+        i++
+    }
+    // "name:password@site" looks like a port at first
+    if (i < url.length && url[i] == ':') { var j = i + 1; while (j < url.length && url[j] != '/' && url[j] != '?' && url[j] != '#') { if (!url[j].isDigit()) return null; j++ } }
+    return if (i == start) null else url.substring(start, i)
+}
+
+/**
+ * Simple JSON-file backed lists. Everything stays on the phone.
+ * With [onLoaded], the file is read in the background (history can be thousands of pages, which used to hold up opening the app);
+ * pages added before it's in are kept on top.
+ */
+class PageList(context: Context, name: String, private val max: Int, onLoaded: (() -> Unit)? = null) {
     private val file = File(context.filesDir, "$name.json")
-    val items: MutableList<Page> = load()
+    val items: MutableList<Page> = if (onLoaded == null) load() else ArrayList()
+    /** False while the file is still being read: nothing is written until then, so an early save can't wipe the list. */
+    @Volatile var loaded = onLoaded == null
+        private set
+    private var saveWhenLoaded = false
+    private var clearedEarly = false
+    /** Goes up with every change, so screens can tell whether they're out of date. */
+    var version = 0
+        private set
+    private var urls: HashSet<String>? = null
+
+    init {
+        if (onLoaded != null) Thread({
+            val old = load()
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                if (!clearedEarly) { val now = items.mapTo(HashSet()) { it.url }; old.forEach { if (it.url !in now) items.add(it) } }
+                loaded = true; changed()
+                if (saveWhenLoaded) save()
+                onLoaded()
+            }
+        }, "connectable-load").start()
+    }
+
+    /** Call after touching [items] directly. */
+    fun changed() { version++; urls = null }
+
+    private fun urlSet() = urls ?: items.mapTo(HashSet(items.size * 2)) { it.url }.also { urls = it }
 
     private fun load(): MutableList<Page> = try {
         val a = JSONArray(file.readText())
@@ -45,21 +97,27 @@ class PageList(context: Context, name: String, private val max: Int) {
     } catch (_: Exception) { mutableListOf() }
 
     fun save() {
+        changed()
+        if (!loaded) { saveWhenLoaded = true; return }
         while (items.size > max) items.removeAt(items.size - 1)
         val copy = items.toList()   // pages don't change, so a shallow copy is a safe snapshot
         val f = file
         Io.run { val a = JSONArray(); copy.forEach { a.put(it.json()) }; Io.writeNow(f, a.toString()) }
     }
 
-    /** Puts the page first, replacing any older copy of the same URL. */
-    fun addFront(p: Page) {
-        items.removeAll { it.url == p.url }
+    /** Puts the page first, replacing any older copy of the same URL, without writing the file yet. */
+    fun putFront(p: Page) {
+        val set = urlSet()
+        if (p.url in set) items.removeAll { it.url == p.url }
         items.add(0, p)
-        save()
+        version++; set += p.url
     }
 
+    fun addFront(p: Page) { putFront(p); save() }
+
     fun remove(url: String) { items.removeAll { it.url == url }; save() }
-    fun contains(url: String) = items.any { it.url == url }
+    fun clear() { items.clear(); if (!loaded) clearedEarly = true; save() }
+    fun contains(url: String) = url in urlSet()
 }
 
 class Prefs(context: Context) {
@@ -90,6 +148,11 @@ class Prefs(context: Context) {
     var desktopSites: Boolean
         get() = p.getBoolean("desktop", false)
         set(v) = p.edit().putBoolean("desktop", v).apply()
+
+    /** When the built-in add-ons last looked for updates. */
+    var addonCheck: Long
+        get() = p.getLong("addon_check", 0L)
+        set(v) = p.edit().putLong("addon_check", v).apply()
 
     var ublockInstalled: Boolean
         get() = p.getBoolean("ublock", false)

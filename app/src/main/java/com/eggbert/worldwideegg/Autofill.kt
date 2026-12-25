@@ -171,6 +171,9 @@ object Autofill {
     /** Called with (session, kind) when a fillable box gets focus, (session, null) when it loses it. */
     var onFocus: ((GeckoSession, String?) -> Unit)? = null
 
+    /** The colour at the top of a tab's page, or null if it didn't have a plain one. */
+    var onColor: ((GeckoSession, Int?) -> Unit)? = null
+
     fun install(rt: GeckoRuntime) {
         rt.autocompleteStorageDelegate = storage
         val ctl = rt.webExtensionController
@@ -190,6 +193,14 @@ object Autofill {
 
     private fun hook(s: GeckoSession, e: WebExtension) {
         s.webExtensionController.setMessageDelegate(e, object : WebExtension.MessageDelegate {
+            override fun onMessage(nativeApp: String, message: Any, sender: WebExtension.MessageSender): GeckoResult<Any>? {
+                val m = message as? JSONObject
+                if (m?.optString("t") == "page") {
+                    if (!s.settings.usePrivateMode) m.optJSONArray("icons")?.takeIf { it.length() > 0 }?.let { SiteIcons.offered(host(sender.url), it) }
+                    onColor?.invoke(s, runCatching { android.graphics.Color.parseColor(m.optString("color")) }.getOrNull())
+                }
+                return null
+            }
             override fun onConnect(port: WebExtension.Port) {
                 port.setDelegate(object : WebExtension.PortDelegate {
                     override fun onPortMessage(message: Any, port: WebExtension.Port) {

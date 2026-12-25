@@ -177,4 +177,28 @@
   document.addEventListener("focusout", e => {
     if (e.target === last && port) port.postMessage({ t: "blur" });
   }, true);
+
+  // Which icon this site uses, so tabs and shortcuts can show it (not in Privacy mode),
+  // and the colour at the top of the page, so the strip behind the clock can match it.
+  try {
+    if (window === window.top && /^https?:$/.test(location.protocol)) {
+      const hidden = browser.extension && browser.extension.inIncognitoContext;
+      const icons = hidden || location.protocol !== "https:" ? [] :
+        [...document.querySelectorAll('link[rel~="icon" i], link[rel^="apple-touch-icon" i]')].slice(0, 12)
+          .map(l => ({ href: l.href, rel: l.rel.toLowerCase(), sizes: l.getAttribute("sizes") || "", type: l.type || "" }));
+      const hex = css => { const c = document.createElement("canvas").getContext("2d"); c.fillStyle = "#010203"; c.fillStyle = css; return c.fillStyle === "#010203" ? "" : c.fillStyle; };
+      const topColor = () => {
+        const metas = [...document.querySelectorAll('meta[name="theme-color" i]')].filter(m => !m.media || matchMedia(m.media).matches);
+        if (metas.length && metas[0].content) { const h = hex(metas[0].content); if (/^#[0-9a-f]{6}$/.test(h)) return h; }
+        for (let el = document.elementFromPoint(innerWidth / 2, 2) || document.body; el; el = el.parentElement) {
+          const h = hex(getComputedStyle(el).backgroundColor);
+          if (/^#[0-9a-f]{6}$/.test(h)) return h;
+        }
+        return "";
+      };
+      let sent = null;
+      const tell = () => { const color = topColor(); if (color !== sent) { sent = color; browser.runtime.sendNativeMessage("connectable", { t: "page", icons, color }).catch(() => {}); } };
+      tell(); setTimeout(tell, 1500);
+    }
+  } catch (_) {}
 })();

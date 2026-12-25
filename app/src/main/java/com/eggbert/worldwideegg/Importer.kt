@@ -23,15 +23,16 @@ object Importer {
 
     private fun html(text: String, bookmarks: PageList): Int {
         var n = 0
-        val existing = bookmarks.items.map { it.url }.toHashSet()
+        val existing = onMain { bookmarks.items.mapTo(HashSet()) { it.url } }
+        val add = ArrayList<Page>()
         for (link in Jsoup.parse(text).select("a[href]")) {
             val url = link.attr("href").trim()
             if ((!url.startsWith("http://", true) && !url.startsWith("https://", true)) || url in existing) continue
             val secs = link.attr("add_date").toLongOrNull() ?: 0L
-            bookmarks.items.add(Page(url, link.text(), if (secs in 1L..(Long.MAX_VALUE / 1000)) secs * 1000 else System.currentTimeMillis()))
+            add.add(Page(url, link.text(), if (secs in 1L..(Long.MAX_VALUE / 1000)) secs * 1000 else System.currentTimeMillis()))
             existing += url; n++
         }
-        bookmarks.save()
+        onMain { bookmarks.items.addAll(add); bookmarks.save() }
         return n
     }
 
@@ -66,9 +67,18 @@ object Importer {
     }
 
     private fun merge(pages: List<Page>, history: PageList): Int {
-        val all = (history.items + pages).sortedByDescending { it.time }.distinctBy { it.url }
-        history.items.clear(); history.items.addAll(all); history.save()
+        val now = onMain { history.items.toList() }
+        val all = (now + pages).sortedByDescending { it.time }.distinctBy { it.url }
+        onMain { history.items.clear(); history.items.addAll(all); history.save() }
         return pages.size
+    }
+
+    /** The lists belong to the main thread; this import runs on its own. */
+    private fun <T> onMain(block: () -> T): T {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return block()
+        val task = java.util.concurrent.FutureTask(block)
+        android.os.Handler(android.os.Looper.getMainLooper()).post(task)
+        return task.get()
     }
 
     private fun parseTime(s: String): Long {
