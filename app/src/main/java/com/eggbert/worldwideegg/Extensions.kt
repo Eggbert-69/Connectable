@@ -40,7 +40,7 @@ object Extensions {
     const val AMO = "https://addons.mozilla.org/android/"
 
     /** Add-ons Connectable installs and removes on its own from settings. */
-    val MANAGED = setOf("uBlock0@raymondhill.net", "addon@darkreader.org", "gdpr@cavi.au.dk", "filler@connectable.egg")
+    val MANAGED = setOf("uBlock0@raymondhill.net", "addon@darkreader.org", "gdpr@cavi.au.dk", "filler@connectable.egg", Stay.ID)
 
     var host: Host? = null
     private val main = Handler(Looper.getMainLooper())
@@ -228,7 +228,7 @@ object Extensions {
     }
 
     private fun hookSession(s: GeckoSession, e: WebExtension) {
-        if (e.id == "filler@connectable.egg") return   // autofill talks to its own delegate
+        if (e.isBuiltIn) return   // autofill talks to its own delegate
         try {
             s.webExtensionController.setActionDelegate(e, object : WebExtension.ActionDelegate {
                 override fun onBrowserAction(extension: WebExtension, session: GeckoSession?, action: WebExtension.Action) { tabAction(s, extension, action) }

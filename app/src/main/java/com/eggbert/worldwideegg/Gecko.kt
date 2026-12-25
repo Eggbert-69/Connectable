@@ -45,7 +45,9 @@ object Gecko {
             .contentBlocking(blocking)
             .consoleOutput(false)
             .aboutConfigEnabled(true)
-            .loginAutofillEnabled(true)
+            // Connectable fills sign-ins when you tap them; pages never get a password just by loading
+            .loginAutofillEnabled(false)
+            .forceUserScalableEnabled(Prefs(c).pinchZoom)
             .globalPrivacyControlEnabled(Prefs(c).gpc)
             .preferredColorScheme(colorScheme(c))
             .fontSizeFactor(Prefs(c).textSize / 100f)
@@ -53,7 +55,9 @@ object Gecko {
         val r = GeckoRuntime.create(c.applicationContext, settings)
         rt = r
         Autofill.init(c)
+        Logins.init(c)
         Autofill.install(r)
+        Stay.sync(c, r)
         r.webExtensionController.promptDelegate = Extensions.promptDelegate
         Extensions.init(r)
         return r
@@ -160,6 +164,14 @@ class Tab(var url: String, var title: String = "", var lastUsed: Long = System.c
     var translated = false
     /** This tab's page runs with tracking protection off (you paused protection on the site). */
     var unprotected = false
+    /** Kept at the front of the tabs, and never moved to Later on its own. */
+    var pinned = false
+    /** Another app opened this page, so Back returns to that app (until you leave Connectable some other way). */
+    var fromApp = false
+    /** The address that didn't load, while the "couldn't load" page is showing. */
+    var failed: String? = null
+    /** It failed because of the connection, so it's tried again when the signal is back. */
+    var failedOffline = false
     /** Your own group for this tab (tab page chips), or null. */
     var group: String? = null
     /** Tracker sites blocked on the current page. */

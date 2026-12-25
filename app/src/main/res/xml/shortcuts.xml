@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="search" android:icon="@drawable/sc_search" android:shortcutShortLabel="@string/sc_search">
+        <intent android:action="com.eggbert.worldwideegg.SEARCH_NOW" android:targetPackage="com.eggbert.worldwideegg" android:targetClass="com.eggbert.worldwideegg.MainActivity" />
+    </shortcut>
+    <shortcut android:shortcutId="new" android:icon="@drawable/sc_new" android:shortcutShortLabel="@string/sc_new">
+        <intent android:action="com.eggbert.worldwideegg.NEW_TAB" android:targetPackage="com.eggbert.worldwideegg" android:targetClass="com.eggbert.worldwideegg.MainActivity" />
+    </shortcut>
+    <shortcut android:shortcutId="private" android:icon="@drawable/sc_private" android:shortcutShortLabel="@string/sc_private">
+        <intent android:action="com.eggbert.worldwideegg.PRIVACY" android:targetPackage="com.eggbert.worldwideegg" android:targetClass="com.eggbert.worldwideegg.MainActivity" />
+    </shortcut>
+    <shortcut android:shortcutId="scan" android:icon="@drawable/sc_scan" android:shortcutShortLabel="@string/sc_scan">
+        <intent android:action="com.eggbert.worldwideegg.SCAN" android:targetPackage="com.eggbert.worldwideegg" android:targetClass="com.eggbert.worldwideegg.MainActivity" />
+    </shortcut>
+</shortcuts>

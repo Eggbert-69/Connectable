@@ -1,0 +1,8 @@
+{
+  "manifest_version": 2,
+  "name": "Connectable stay signed in",
+  "version": "1.0",
+  "browser_specific_settings": { "gecko": { "id": "keeper@connectable.egg" } },
+  "permissions": ["cookies", "<all_urls>"],
+  "background": { "scripts": ["keep.js"], "persistent": true }
+}

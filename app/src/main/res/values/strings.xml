@@ -3,4 +3,8 @@
     <string name="widget_desc">Search bar and your top sites. Stretch it taller for recent pages.</string>
     <string name="tabs_widget_desc">Your open tabs, one tap to jump back in.</string>
     <string name="glance_widget_desc">Weather, Claude Duet, reminders and your Later pile.</string>
+    <string name="sc_search">Search</string>
+    <string name="sc_new">New tab</string>
+    <string name="sc_private">Privacy mode</string>
+    <string name="sc_scan">Scan a code</string>
 </resources>

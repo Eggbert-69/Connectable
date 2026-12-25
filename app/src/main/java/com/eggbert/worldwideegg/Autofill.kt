@@ -109,6 +109,9 @@ object Autofill {
         .email(p.email)
         .build()
 
+    fun entry(l: Logins.Login, pass: String): Autocomplete.LoginEntry = Autocomplete.LoginEntry.Builder()
+        .guid(l.id).origin(l.origin).formActionOrigin(l.origin).username(l.user).password(pass).build()
+
     private fun fromGecko(a: Autocomplete.Address): Profile {
         val lines = (a.streetAddress ?: "").split("\n").map { it.trim() }.filter { it.isNotBlank() }
         var first = a.givenName ?: ""
@@ -139,6 +142,12 @@ object Autofill {
     }
 
     val storage = object : Autocomplete.StorageDelegate {
+        /** The engine only learns which usernames there are. The password goes out when you tap one (see MainActivity.doLogin). */
+        override fun onLoginFetch(domain: String): GeckoResult<Array<Autocomplete.LoginEntry>> =
+            GeckoResult.fromValue(Logins.forDomain(domain).map { entry(it, Logins.HIDDEN) }.toTypedArray())
+
+        override fun onLoginSave(login: Autocomplete.LoginEntry) { Logins.save(login.origin, login.username, login.password) }
+
         override fun onAddressFetch(): GeckoResult<Array<Autocomplete.Address>> =
             GeckoResult.fromValue(if (enabled) profiles().filter { !it.isEmpty }.map { toGecko(it) }.toTypedArray() else emptyArray())
 

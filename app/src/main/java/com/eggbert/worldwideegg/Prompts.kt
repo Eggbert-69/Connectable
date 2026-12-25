@@ -143,6 +143,29 @@ class Prompts(private val a: MainActivity) : PromptDelegate, PermissionDelegate 
         return r
     }
 
+    // ---------- remembered sign-ins ----------
+
+    /** A sign-in box is in focus: show the sign-ins that fit in the strip above the keyboard. */
+    override fun onLoginSelect(
+        session: GeckoSession, request: PromptDelegate.AutocompleteRequest<Autocomplete.LoginSelectOption>,
+    ): GeckoResult<PromptResponse> {
+        val r = GeckoResult<PromptResponse>()
+        request.setDelegate(object : PromptDelegate.PromptInstanceDelegate {
+            override fun onPromptDismiss(prompt: PromptDelegate.BasePrompt) { a.loginGeckoGone(request) }
+        })
+        a.loginGecko(session, request, r)
+        return r
+    }
+
+    /** You just signed in. Connectable asks in its own card and saves it itself, so the page is let go right away. */
+    override fun onLoginSave(
+        session: GeckoSession, request: PromptDelegate.AutocompleteRequest<Autocomplete.LoginSaveOption>,
+    ): GeckoResult<PromptResponse> {
+        // half-typed guesses come through here too; only a real sign-in is worth a card
+        request.options.firstOrNull()?.takeIf { it.hint and Autocomplete.SaveOption.Hint.LOW_CONFIDENCE == 0 }?.value?.let { a.offerLogin(session, it.origin, it.username, it.password) }
+        return GeckoResult.fromValue(request.dismiss())
+    }
+
     override fun onPopupPrompt(session: GeckoSession, prompt: PromptDelegate.PopupPrompt): GeckoResult<PromptResponse> =
         GeckoResult.fromValue(prompt.confirm(AllowOrDeny.ALLOW))
 

@@ -11,7 +11,7 @@ android {
         minSdk = 31
         targetSdk = 36
         versionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
-        versionName = "0.30." + (System.getenv("GITHUB_RUN_NUMBER") ?: "0")
+        versionName = "0.31." + (System.getenv("GITHUB_RUN_NUMBER") ?: "0")
         ndk { abiFilters += listOf("arm64-v8a") }
     }
 
@@ -54,7 +54,10 @@ val geckoviewVersion: String by lazy { (findProperty("geckoviewVersion") as Stri
 dependencies {
     implementation("org.mozilla.geckoview:geckoview:$geckoviewVersion")
     implementation("org.jsoup:jsoup:1.18.3")
+    // the phone's own code scanner (Google Play services shows it, so Connectable needs no camera access for it)
+    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20250517")   // Android's own is only a stub in tests
 }
 
 // Prints the resolved GeckoView version and dumps its public API (used for diagnostics in CI)

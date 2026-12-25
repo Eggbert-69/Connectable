@@ -21,8 +21,9 @@ object Io {
     }
 }
 
-data class Page(val url: String, val title: String, val time: Long = System.currentTimeMillis()) {
-    fun json(): JSONObject = JSONObject().put("u", url).put("t", title).put("ts", time)
+/** [folder] is only used by bookmarks; blank = not in one. */
+data class Page(val url: String, val title: String, val time: Long = System.currentTimeMillis(), val folder: String = "") {
+    fun json(): JSONObject = JSONObject().put("u", url).put("t", title).put("ts", time).apply { if (folder.isNotBlank()) put("f", folder) }
     val label: String get() = title.ifBlank { site }
 
     // worked out once and kept: lists of thousands of pages ask for these on every search
@@ -34,7 +35,7 @@ data class Page(val url: String, val title: String, val time: Long = System.curr
     val key: String get() = keyOnce ?: (title + "\n" + url.substringAfter("://")).lowercase().also { keyOnce = it }
 
     companion object {
-        fun of(o: JSONObject) = Page(o.optString("u"), o.optString("t"), o.optLong("ts"))
+        fun of(o: JSONObject) = Page(o.optString("u"), o.optString("t"), o.optLong("ts"), o.optString("f"))
     }
 }
 
@@ -115,6 +116,17 @@ class PageList(context: Context, name: String, private val max: Int, onLoaded: (
 
     fun addFront(p: Page) { putFront(p); save() }
 
+    /** Swaps a page for a changed copy of itself, in the same place. */
+    fun swap(old: Page, new: Page) { val i = items.indexOfFirst { it.url == old.url }; if (i >= 0) { items[i] = new; save() } }
+
+    /** Adds what's missing, in order, after what's already here. Returns how many were new. */
+    fun merge(more: List<Page>): Int {
+        val have = items.mapTo(HashSet()) { it.url }
+        val add = more.filter { have.add(it.url) }
+        items.addAll(add); if (add.isNotEmpty()) save()
+        return add.size
+    }
+
     fun remove(url: String) { items.removeAll { it.url == url }; save() }
     fun clear() { items.clear(); if (!loaded) clearedEarly = true; save() }
     fun contains(url: String) = url in urlSet()
@@ -140,6 +152,38 @@ class Prefs(context: Context) {
     var adBlock: Boolean
         get() = p.getBoolean("adblock", true)
         set(v) = p.edit().putBoolean("adblock", v).apply()
+
+    /** Keep website sign-ins when the phone closes the app in the background. */
+    var staySignedIn: Boolean
+        get() = p.getBoolean("stay_signed_in", true)
+        set(v) = p.edit().putBoolean("stay_signed_in", v).apply()
+
+    /** Offer to remember sign-ins, for one-tap filling. */
+    var rememberLogins: Boolean
+        get() = p.getBoolean("remember_logins", true)
+        set(v) = p.edit().putBoolean("remember_logins", v).apply()
+
+    /** When filling a remembered sign-in asks for your fingerprint: "always", "15" (not again for 15 minutes) or "never". */
+    var loginLock: String
+        get() = p.getString("login_lock", "15") ?: "15"
+        set(v) = p.edit().putString("login_lock", v).apply()
+
+    /** Pinch to zoom even on sites that turn it off. */
+    var pinchZoom: Boolean
+        get() = p.getBoolean("pinch_zoom", true)
+        set(v) = p.edit().putBoolean("pinch_zoom", v).apply()
+
+    /** How fast reader mode reads out loud. */
+    var voiceRate: Float
+        get() = p.getFloat("voice_rate", 1f)
+        set(v) = p.edit().putFloat("voice_rate", v).apply()
+
+    /** Your own search shortcuts, on top of the built-in ones. */
+    var searchKeys: List<SearchKey>
+        get() = SearchKeys.parse(p.getString("search_keys", null))
+        set(v) = p.edit().putString("search_keys", SearchKeys.json(v)).apply()
+    /** Yours first, so using a built-in's word for something else works. */
+    val allSearchKeys get() = searchKeys.let { mine -> mine + SearchKeys.builtIn.filter { b -> mine.none { it.key.equals(b.key, true) } } }
 
     var autoParkDays: Int
         get() = p.getInt("autopark_days", 7)

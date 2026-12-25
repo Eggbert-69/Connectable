@@ -64,6 +64,9 @@ class MainActivity : Activity() {
         const val REQ_NOTIFY = 17
         const val REQ_XPI = 18
         const val REQ_THEME_PHOTO = 19
+        const val REQ_VOICE = 20
+        const val REQ_BACKUP = 21
+        const val ACTION_DOWNLOADS = "com.eggbert.worldwideegg.DOWNLOADS"
         /** Heights of the bar and its small version, in dp. */
         private const val BAR_H = 54
         private const val MINI_H = 34
@@ -193,7 +196,15 @@ class MainActivity : Activity() {
             if (tabs.isEmpty()) newTab("", select = true) else select(active ?: tabs.first())
         }
         main.postDelayed({ Gecko.syncAdBlock(this) }, 1500)
-        Downloads.onSaved = { name, open -> if (isResumedNow) snack("Saved $name", "Open" to { try { startActivity(open) } catch (_: Exception) { toast("No app on your phone opens this kind of file") } }, 8000) else toast("Saved $name to Downloads") }
+        Downloads.init(this)
+        Downloads.onSay = { toast(it) }
+        Downloads.onChange = { downloadsMoved(it) }
+        Downloads.onEnd = { d ->
+            if (!isResumedNow) DownloadService.tell(this, d)
+            else if (d.state == Downloads.State.DONE) snack("Saved ${d.name}", "Open" to { openDownload(d) }, 8000)
+            else snack("${d.name} didn't finish", if (d.from.startsWith("http")) "Try again" to { Downloads.again(this, d) } else null, 8000)
+        }
+        watchSignal()
         Autofill.onColor = { s, c -> tabs.firstOrNull { it.session === s }?.let { t -> t.topColor = c; if (t === active) paintTop() } }
         Autofill.onFocus = { s, kind -> if (kind != null) autofillFocus(s) else autofillBlur(s) }
 
@@ -292,12 +303,15 @@ class MainActivity : Activity() {
         // leaving the app locks Privacy mode again
         // (not while the file picker is open for a page: the upload would be cancelled under you)
         if (started && privacyMode && !prompts.choosingFile) exitPrivacy(locked = true)
+        // you've been somewhere else since, so Back shouldn't throw you out to the app that opened this page any more
+        tabs.forEach { it.fromApp = false }
     }
 
     override fun onDestroy() {
         if (started && privacyMode) privacyTabs.forEach { closeSession(it) }
         updateReceiver?.let { runCatching { unregisterReceiver(it) } }
-        Downloads.onSaved = null; Autofill.onColor = null
+        Downloads.onSay = null; Downloads.onChange = null; Downloads.onEnd = null; Autofill.onColor = null
+        signal?.let { runCatching { getSystemService(android.net.ConnectivityManager::class.java).unregisterNetworkCallback(it) } }
         super.onDestroy()
     }
 
@@ -318,6 +332,8 @@ class MainActivity : Activity() {
                 if (resultCode == RESULT_OK && data != null) savePickedPhotos(data, studio)
             }
             REQ_THEME_PHOTO -> if (resultCode == RESULT_OK) data?.data?.let { readThemePhoto(it) }
+            REQ_VOICE -> if (resultCode == RESULT_OK) data?.getStringArrayListExtra(android.speech.RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.let { go(it) }
+            REQ_BACKUP -> if (resultCode == RESULT_OK) data?.data?.let { writeBackup(it) }
             REQ_XPI -> if (resultCode == RESULT_OK) data?.data?.let { Extensions.installFile(this, it) }
         }
     }
@@ -353,6 +369,22 @@ class MainActivity : Activity() {
             }, 350)
             return true
         }
+        when (i.action) {
+            ACTION_DOWNLOADS -> { if (tabs.isEmpty()) newTab("", select = true) else if (!started) select(active ?: tabs.first()); closeGrid(null, animate = false); showDownloads(); return true }
+            "com.eggbert.worldwideegg.SEARCH_NOW" -> return handleIntent(Intent(SearchWidget.ACTION_SEARCH))
+            "com.eggbert.worldwideegg.NEW_TAB", "com.eggbert.worldwideegg.SCAN" -> {
+                closeSheet(animate = false); closeGrid(null, animate = false)
+                val cur = active
+                if (cur == null || cur.url.isNotBlank()) newTab("", select = true) else select(cur)
+                if (i.action!!.endsWith("SCAN")) main.postDelayed({ scanCode() }, 300)
+                return true
+            }
+            "com.eggbert.worldwideegg.PRIVACY" -> {
+                if (tabs.isEmpty()) newTab("", select = true) else select(active ?: tabs.first())
+                if (!privacyMode) main.postDelayed({ if (!privacyMode) togglePrivacy() }, 300)
+                return true
+            }
+        }
         val target = when (i.action) {
             // only web links from other apps: an app could otherwise hand us javascript:, file: or about: URLs
             Intent.ACTION_VIEW -> i.dataString?.takeIf { (Uri.parse(it).scheme?.lowercase() ?: "") in setOf("http", "https") }
@@ -363,8 +395,55 @@ class MainActivity : Activity() {
             else -> null
         }
         if (target.isNullOrBlank()) return false
-        newTab(target, select = true)
+        closeSheet(animate = false); closeGrid(null, animate = false)
+        val was = active
+        // already open? go to that tab instead of opening it twice
+        val open = if (i.action == Intent.ACTION_VIEW) tabs.firstOrNull { sameUrl(it.url, target) } else null
+        val t = if (open != null) open.also { select(it) } else newTab(target, select = true)
+        // a link from another app: Back takes you straight back there
+        if (i.action == Intent.ACTION_VIEW && referrer?.host != packageName) {
+            t.fromApp = true; openedOver = if (open == null) was?.id ?: -1 else -1
+        }
         return true
+    }
+
+    /** The tab you were on before a link from another app opened on top of it. */
+    private var openedOver = -1L
+
+    private fun sameUrl(a: String, b: String) = a.isNotBlank() && a.substringBefore('#').removeSuffix("/") == b.substringBefore('#').removeSuffix("/")
+
+    /** Back to the app that opened this page. Its tab goes too, unless it was already open before. */
+    private fun backToApp(t: Tab) {
+        t.fromApp = false
+        moveTaskToBack(true)
+        val under = openedOver; openedOver = -1
+        if (under < 0) return
+        main.postDelayed({
+            if (t !in tabs || isResumedNow) return@postDelayed
+            tabs.firstOrNull { it.id == under }?.let { if (t === active) select(it) }
+            closeTab(t)
+        }, 400)
+    }
+
+    private var signal: android.net.ConnectivityManager.NetworkCallback? = null
+
+    private fun online() = try {
+        val cm = getSystemService(android.net.ConnectivityManager::class.java)
+        cm.getNetworkCapabilities(cm.activeNetwork)?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+    } catch (_: Exception) { true }
+
+    /** When the signal comes back, pages that couldn't load because of it load by themselves. */
+    private fun watchSignal() {
+        val cb = object : android.net.ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: android.net.Network) { main.postDelayed({ if (!isDestroyed) tabs.filter { it.failedOffline }.forEach { if (it === active || it === splitTab) retry(it) } }, 700) }
+        }
+        try { getSystemService(android.net.ConnectivityManager::class.java).registerDefaultNetworkCallback(cb); signal = cb } catch (_: Exception) { }
+    }
+
+    private fun retry(t: Tab) {
+        val url = t.failed ?: return
+        t.failed = null; t.failedOffline = false; t.url = url
+        t.session?.loadUri(url)
     }
 
     // ============================================================ UI
@@ -964,7 +1043,10 @@ class MainActivity : Activity() {
         engineChip.animate().rotationY(180f).setDuration(220).withEndAction {
             engineChip.rotationY = 0f; refreshBar()
         }.start()
-        Toast.makeText(this, "Searching with ${prefs.engineName}", Toast.LENGTH_SHORT).show()
+        // on a results page, the same search again with the other one
+        val again = if (urlField.hasFocus()) null else active?.url?.let { SearchKeys.queryOf(it) }
+        if (again != null) load(prefs.searchUrl(again))
+        Toast.makeText(this, if (again != null) "Same search on ${prefs.engineName}" else "Searching with ${prefs.engineName}", Toast.LENGTH_SHORT).show()
         if (urlField.hasFocus()) showSuggestions(urlField.text.toString())
     }
 
@@ -994,7 +1076,7 @@ class MainActivity : Activity() {
     }
 
     private fun go(input: String) {
-        val url = toUrl(input, prefs)
+        val url = SearchKeys.find(input, prefs.allSearchKeys)?.let { (k, words) -> k.link(words) } ?: toUrl(input, prefs)
         hideKeyboard()
         if (url.isBlank()) return
         load(url)
@@ -1003,7 +1085,7 @@ class MainActivity : Activity() {
     private fun load(url: String) {
         val t = active ?: newTab("", select = true)
         if (t !in tabs) return
-        t.url = url
+        t.url = url; t.fromApp = false; t.failed = null; t.failedOffline = false
         showHome(false); paintTop()
         hideCover()
         val s = ensureSession(t) ?: return
@@ -1046,14 +1128,61 @@ class MainActivity : Activity() {
     private var sugFor = 0
 
     /** Rows are kept and refilled, never rebuilt, so the list doesn't flicker while you type. */
-    private fun showSugs(list: List<Sug>) {
+    private fun showSugs(list: List<Sug>, quick: Boolean = false) {
+        quickRow.visibility = if (quick) View.VISIBLE else View.GONE
         while (sugRows.size < list.size) sugRows += SugRow().also { suggestList.addView(it.view) }
         sugRows.forEachIndexed { i, r ->
             val s = list.getOrNull(i)
             r.view.visibility = if (s == null) View.GONE else View.VISIBLE
             if (s != null) r.bind(s)
         }
-        suggestScroll.visibility = if (list.isEmpty() || !urlField.hasFocus()) View.GONE else View.VISIBLE
+        suggestScroll.visibility = if ((list.isEmpty() && !quick) || !urlField.hasFocus()) View.GONE else View.VISIBLE
+    }
+
+    /** Speak a search or scan a code, at the top of the list before you've typed anything. */
+    private val quickRow: LinearLayout by lazy {
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; setPadding(dp(4), dp(4), dp(4), dp(6))
+            listOf(Triple("🎤", "Speak") { speakSearch() }, Triple("▣", "Scan a code") { hideKeyboard(); scanCode() }).forEachIndexed { i, (icon, label, act) ->
+                addView(Ui.text(this@MainActivity, "$icon  $label", 14.5f, bold = true).apply {
+                    gravity = Gravity.CENTER; background = Ui.chip(this@MainActivity, radiusDp = 20f); setPadding(dp(10), 0, dp(10), 0); contentDescription = label
+                    setOnClickListener { act() }; Ui.squish(this)
+                }, LinearLayout.LayoutParams(0, dp(46), 1f).apply { if (i > 0) marginStart = dp(8) })
+            }
+            suggestList.addView(this, 0)
+        }
+    }
+
+    private fun speakSearch() {
+        hideKeyboard()
+        try {
+            startActivityForResult(Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                .putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL, android.speech.RecognizerIntent.LANGUAGE_MODEL_WEB_SEARCH)
+                .putExtra(android.speech.RecognizerIntent.EXTRA_PROMPT, "Say what to search for"), REQ_VOICE)
+        } catch (_: Exception) { toast("Your phone has no voice typing app") }
+    }
+
+    /** Scans a QR code or barcode. Links open; anything else can be copied or searched. */
+    private fun scanCode() {
+        try {
+            com.google.mlkit.vision.codescanner.GmsBarcodeScanning.getClient(this, com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions.Builder().enableAutoZoom().build())
+                .startScan().addOnSuccessListener { code -> scanned(code.rawValue.orEmpty()) }
+                .addOnFailureListener { toast("The scanner isn't ready yet. Try again in a minute.") }
+        } catch (_: Throwable) { toast("Couldn't open the scanner") }
+    }
+
+    private fun scanned(text: String) {
+        val t = text.trim()
+        if (t.isEmpty()) { toast("Nothing in that code"); return }
+        val url = toUrl(t, prefs)
+        if (Regex("""^https?://""", RegexOption.IGNORE_CASE).containsMatchIn(url) && !url.startsWith(prefs.searchUrl(""))) {
+            if (active?.url?.isBlank() != false) load(url) else newTab(url, select = true)
+            return
+        }
+        val d = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Scanned").setMessage(t.take(600))
+            .setPositiveButton("Search") { _, _ -> newTab(prefs.searchUrl(t), select = true) }
+            .setNeutralButton("Copy") { _, _ -> copy(t) }.setNegativeButton("Close", null).create()
+        d.window?.setBackgroundDrawable(Ui.glass(this, 26f, 0xFA)); d.show()
     }
 
     private fun open(url: String): () -> Unit = { hideKeyboard(); load(url) }
@@ -1068,13 +1197,15 @@ class MainActivity : Activity() {
             bookmarks.items.take(6).forEach { p -> list += Sug("★", p.site, p.label, p.site, open(p.url)) }
             parked.items.take(4).forEach { p -> list += Sug("⏸", p.site, p.label, "Later · " + p.site) { hideKeyboard(); unpark(p) } }
             suggestScroll.scrollTo(0, 0)
-            showSugs(list)
+            showSugs(list, quick = true)
             return
         }
         // what you typed always works right away; your own pages are looked up in the background and web suggestions join after
         val asUrl = toUrl(query, prefs)
         val first = ArrayList<Sug>()
         if (!asUrl.startsWith(prefs.searchUrl(""))) first += Sug("→", null, host(asUrl), asUrl) { go(query) }
+        // "yt cats": straight to YouTube's own search
+        SearchKeys.find(q, prefs.allSearchKeys)?.let { (k, words) -> first += Sug("⌕", host(k.url), words, "Search ${k.name}", open(k.link(words))) }
         val search = Sug("⌕", null, query, "Search ${prefs.engineName}", open(prefs.searchUrl(query)))
         val openTabs = tabs.filter { it !== active && it.url.isNotBlank() }.map { Page(it.url, it.title) to it }
         val marks = bookmarks.items.toList(); val later = parked.items.toList(); val past = history.items.toList()
@@ -1082,7 +1213,7 @@ class MainActivity : Activity() {
         fun draw() {
             if (turn != sugFor) return
             val list = ArrayList<Sug>()
-            top?.let { list += it }
+            if (first.isEmpty()) top?.let { list += it }
             list += first; list += search
             web.forEach { w -> list += Sug("⌕", null, w, null, open(prefs.searchUrl(w))) }
             list += mine
@@ -1140,7 +1271,7 @@ class MainActivity : Activity() {
         val t = Tab(url)
         t.private = privacyMode
         val idx = after?.let { tabs.indexOf(it) + 1 } ?: tabs.size
-        tabs.add(idx.coerceIn(0, tabs.size), t)
+        tabs.add(idx.coerceIn(tabs.count { it.pinned }, tabs.size), t)
         if (select) {
             select(t)
 
@@ -1165,7 +1296,7 @@ class MainActivity : Activity() {
             if (prev != null && prev in tabs && prev !== t && prev.url.isNotBlank()) splitTab = prev else exitSplit()
         }
         if (active !== t && grid == null) capture()
-        if (active !== t) hideFillStrip()
+        if (active !== t) { askingOwner = false; hideFillStrip(); dropLoginCard() }
         val prev = active
         active = t
         t.lastUsed = System.currentTimeMillis()
@@ -1266,8 +1397,8 @@ class MainActivity : Activity() {
         if (i < 0) return
         if (park && t.url.isNotBlank() && !t.private) parked.addFront(Page(t.url, t.title))
         if (t.url.isNotBlank() && !t.private) {
-            closed.add(0, Closed(t.url, t.title, t.state, if (t.state == null) t.stateJson else null, t.group, t.desktop, i, park))
-            while (closed.size > 20) closed.removeAt(closed.size - 1)
+            closed.add(0, Closed(t.url, t.title, t.state, if (t.state == null) t.stateJson else null, t.group, t.desktop, i, park, t.pinned))
+            while (closed.size > 60) closed.removeAt(closed.size - 1)
         }
         tabs.removeAt(i)
         if (t === splitTab) exitSplit()
@@ -1282,26 +1413,59 @@ class MainActivity : Activity() {
 
     /** Tabs you closed since opening the app, newest first, so any of them can come back with its back button intact. */
     private class Closed(val url: String, val title: String, val state: GeckoSession.SessionState?, val json: String?, val group: String?,
-                         val desktop: Boolean, val at: Int, val parked: Boolean)
+                         val desktop: Boolean, val at: Int, val parked: Boolean, val pinned: Boolean)
     private val closed = ArrayList<Closed>()
 
-    private fun reopenClosed() {
-        val c = closed.removeFirstOrNull() ?: run { toast("No closed tabs to bring back"); return }
-        if (privacyMode) { closed.add(0, c); return }
-        if (c.parked) parked.remove(c.url)
-        val t = Tab(c.url, c.title)
-        if (c.state != null) t.state = c.state else t.stateJson = c.json
-        t.group = c.group; t.desktop = c.desktop
-        tabs.add(c.at.coerceIn(0, tabs.size), t)
-        t.thumb = null
-        if (grid != null) { rebuildGrid(); refreshTabCount(); saveTabsSoon() } else select(t)
+    /** Brings back the last [n] tabs you closed, where they were. */
+    private fun reopenClosed(n: Int = 1) {
+        if (closed.isEmpty()) { toast("No closed tabs to bring back"); return }
+        if (privacyMode) return
+        var last: Tab? = null
+        repeat(minOf(n, closed.size)) {
+            val c = closed.removeAt(0)
+            if (c.parked) parked.remove(c.url)
+            val t = Tab(c.url, c.title)
+            if (c.state != null) t.state = c.state else t.stateJson = c.json
+            t.group = c.group; t.desktop = c.desktop; t.pinned = c.pinned
+            val pins = tabs.count { it.pinned }
+            tabs.add(if (c.pinned) c.at.coerceIn(0, pins) else c.at.coerceIn(pins, tabs.size), t)
+            last = t
+        }
+        if (grid != null) { rebuildGrid(); refreshTabCount(); saveTabsSoon() } else last?.let { select(it) }
     }
 
     /** "Closed" with an Undo. In Privacy mode closed tabs are gone for good, so there's nothing to undo. */
-    private fun closedNote(park: Boolean) {
-        if (privacyMode || closed.isEmpty()) { toast(if (park) "Moved to Later" else "Closed"); return }
-        snack(if (park) "Moved to Later" else "Tab closed", "Undo" to { reopenClosed() })
+    private fun closedNote(park: Boolean, n: Int = 1) {
+        val what = if (n == 1) (if (park) "Moved to Later" else "Tab closed") else if (park) "Moved $n tabs to Later" else "Closed $n tabs"
+        if (privacyMode || closed.isEmpty()) { toast(what); return }
+        snack(what, "Undo" to { reopenClosed(n) })
     }
+
+    /** Closes several tabs at once, moving to one that stays first, so the pages in between never flash by. Returns how many can be undone. */
+    private fun closeMany(list: List<Tab>, park: Boolean): Int {
+        val going = list.filter { it in tabs }.toSet()
+        val a = active
+        if (a != null && a in going) {
+            val i = tabs.indexOf(a)
+            val stay = tabs.drop(i).firstOrNull { it !in going } ?: tabs.take(i).lastOrNull { it !in going }
+            if (stay != null) select(stay) else newTab("", select = true)
+        }
+        going.forEach { closeTab(it, park = park && !it.private) }
+        return going.count { it.url.isNotBlank() }
+    }
+
+    /** Puts tabs at the front and keeps them there, or lets them go again. */
+    private fun setPinned(list: List<Tab>, on: Boolean) {
+        list.filter { it in tabs && it.pinned != on }.forEach { t ->
+            tabs.remove(t); t.pinned = false
+            tabs.add(tabs.count { it.pinned }, t); t.pinned = on
+        }
+        saveTabsSoon()
+    }
+
+    /** Tabs showing the same page as another one. Keeps the one you're on, then a pinned one, then the one you used last. */
+    private fun doubles(): List<Tab> = tabs.filter { it.url.isNotBlank() }.groupBy { it.url.substringBefore('#').removeSuffix("/") }.values
+        .filter { it.size > 1 }.flatMap { same -> val keep = same.firstOrNull { it === active } ?: same.firstOrNull { it.pinned } ?: same.maxByOrNull { it.lastUsed }; same.filter { it !== keep && !it.pinned } }
 
     private var snackView: View? = null
     private fun dropSnack() { snackView?.let { root.removeView(it) }; snackView = null }
@@ -1356,7 +1520,7 @@ class MainActivity : Activity() {
     /** DuckDuckGo-style fire button: closes every tab and wipes history, cookies and site data. */
     private fun confirmFire() {
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Burn everything?")
-            .setMessage("Closes all ${tabs.size} tabs and clears history, cookies, site data and cache. You'll be signed out of websites.\n\nPrivacy mode's saved tabs are burned too. Bookmarks, Later tabs, autofill and your settings stay.")
+            .setMessage("Closes all ${tabs.size} tabs and clears history, cookies, site data and cache. You'll be signed out of websites.\n\nPrivacy mode's saved tabs are burned too. Bookmarks, Later tabs, remembered sign-ins, autofill and your settings stay.")
             .setPositiveButton("Burn") { _, _ -> fire() }
             .setNegativeButton("Cancel", null).show()
     }
@@ -1391,7 +1555,7 @@ class MainActivity : Activity() {
         val days = prefs.autoParkDays
         if (days <= 0) return
         val cutoff = System.currentTimeMillis() - days * 86_400_000L
-        val old = tabs.filter { it !== active && it.lastUsed < cutoff }
+        val old = tabs.filter { it !== active && !it.pinned && it.lastUsed < cutoff }
         if (old.isEmpty()) return
         old.forEach { closeTab(it, park = true) }
         Toast.makeText(this, "Moved ${old.size} old tab${if (old.size == 1) "" else "s"} to Later", Toast.LENGTH_SHORT).show()
@@ -1410,13 +1574,13 @@ class MainActivity : Activity() {
     }
 
     /** What gets saved per tab, copied on the main thread (cheap) so the JSON can be built off it. */
-    private class TabSnap(val u: String, val t: String, val ts: Long, val d: Boolean, val tab: Tab, val a: Boolean, val g: String?)
+    private class TabSnap(val u: String, val t: String, val ts: Long, val d: Boolean, val tab: Tab, val a: Boolean, val g: String?, val p: Boolean)
 
-    private fun snap(list: List<Tab>, act: Tab?) = list.map { TabSnap(it.url, it.title, it.lastUsed, it.desktop && !it.private, it, it === act, it.group) }
+    private fun snap(list: List<Tab>, act: Tab?) = list.map { TabSnap(it.url, it.title, it.lastUsed, it.desktop && !it.private, it, it === act, it.group, it.pinned) }
 
     private fun tabsJson(list: List<TabSnap>): String {
         val a = JSONArray()
-        list.forEach { x -> a.put(JSONObject().put("u", x.u).put("t", x.t).put("ts", x.ts).put("d", x.d).put("s", x.tab.stateJson ?: JSONObject.NULL).put("a", x.a).put("g", x.g ?: JSONObject.NULL)) }
+        list.forEach { x -> a.put(JSONObject().put("u", x.u).put("t", x.t).put("ts", x.ts).put("d", x.d).put("s", x.tab.stateJson ?: JSONObject.NULL).put("a", x.a).put("g", x.g ?: JSONObject.NULL).put("p", x.p)) }
         return a.toString()
     }
 
@@ -1450,7 +1614,7 @@ class MainActivity : Activity() {
                 t.private = true
                 t.desktop = o.optBoolean("d")
                 t.stateJson = if (o.isNull("s")) null else o.optString("s")
-                t.group = if (o.isNull("g")) null else o.optString("g").ifBlank { null }
+                t.group = if (o.isNull("g")) null else o.optString("g").ifBlank { null }; t.pinned = o.optBoolean("p")
                 privacyTabs += t
                 if (o.optBoolean("a")) privacyActive = t
             }
@@ -1459,22 +1623,7 @@ class MainActivity : Activity() {
 
     private fun togglePrivacy() { if (privacyMode) exitPrivacy(locked = false) else unlockPrivacy { enterPrivacy() } }
 
-    private fun unlockPrivacy(onOk: () -> Unit) {
-        val auth = android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_WEAK or
-            android.hardware.biometrics.BiometricManager.Authenticators.DEVICE_CREDENTIAL
-        val bm = getSystemService(android.hardware.biometrics.BiometricManager::class.java)
-        if (bm.canAuthenticate(auth) != android.hardware.biometrics.BiometricManager.BIOMETRIC_SUCCESS) {
-            toast("Set up a fingerprint, face or screen lock to use Privacy mode"); return
-        }
-        android.hardware.biometrics.BiometricPrompt.Builder(this)
-            .setTitle("Privacy mode")
-            .setSubtitle("Unlock your private tabs")
-            .setAllowedAuthenticators(auth)
-            .build()
-            .authenticate(android.os.CancellationSignal(), mainExecutor, object : android.hardware.biometrics.BiometricPrompt.AuthenticationCallback() {
-                override fun onAuthenticationSucceeded(result: android.hardware.biometrics.BiometricPrompt.AuthenticationResult?) { onOk() }
-            })
-    }
+    private fun unlockPrivacy(onOk: () -> Unit) = askOwner("Privacy mode", "Unlock your private tabs", onOk = onOk)
 
     private fun enterPrivacy() {
         if (privacyMode || isDestroyed || isFinishing) return
@@ -1549,7 +1698,7 @@ class MainActivity : Activity() {
                 val t = Tab(o.optString("u"), o.optString("t"), o.optLong("ts"))
                 t.desktop = o.optBoolean("d")
                 t.stateJson = if (o.isNull("s")) null else o.optString("s")
-                t.group = if (o.isNull("g")) null else o.optString("g").ifBlank { null }
+                t.group = if (o.isNull("g")) null else o.optString("g").ifBlank { null }; t.pinned = o.optBoolean("p")
                 tabs += t
                 if (o.optBoolean("a")) active = t
             }
@@ -1566,10 +1715,13 @@ class MainActivity : Activity() {
         Autofill.attach(s)
         Extensions.attach(s)
         s.permissionDelegate = prompts
+        s.selectionActionDelegate = Selecting(this, onSearch = { w -> newTab(prefs.searchUrl(w), select = true) },
+            onTranslate = { w -> newTab("https://translate.google.com/?sl=auto&tl=${java.util.Locale.getDefault().language.ifBlank { "en" }}&op=translate&text=" + Uri.encode(w.take(4000)), select = true) })
 
         s.navigationDelegate = object : GeckoSession.NavigationDelegate {
             override fun onLocationChange(session: GeckoSession, url: String?, perms: List<GeckoSession.PermissionDelegate.ContentPermission>, hasUserGesture: Boolean) {
                 if (t.session !== s) return
+                if (t.failed != null && url != null && (url.startsWith("data:") || url == t.failed)) { t.url = t.failed!!; if (t === active) refreshBar(); return }
                 if (url != null && url != "about:blank") { if (host(url) != host(t.url)) t.topColor = null; t.url = url }
                 if (t !in tabs) return
                 if (t === active) { refreshBar(); applySite() }
@@ -1602,6 +1754,11 @@ class MainActivity : Activity() {
             override fun onLoadRequest(session: GeckoSession, request: GeckoSession.NavigationDelegate.LoadRequest): GeckoResult<AllowOrDeny> {
                 if (t.session !== s || (t.private && !current())) return GeckoResult.deny()
                 val scheme = Uri.parse(request.uri).scheme?.lowercase() ?: return GeckoResult.allow()
+                // the buttons on Connectable's own "couldn't load" page; they do nothing anywhere else
+                if (scheme == "connectable") {
+                    if (t.failed != null) main.post { if (current()) { if (request.uri == ErrorPage.RETRY) retry(t) else { t.failed = null; if (t.canGoBack) s.goBack() else backToHome(t) } } }
+                    return GeckoResult.deny()
+                }
                 // "Add to Firefox" on addons.mozilla.org (or any .xpi link): add it here instead of downloading it
                 if ((scheme == "https" || scheme == "http") && Extensions.isXpi(request.uri)) {
                     main.post { if (current()) Extensions.installUrl(request.uri) }
@@ -1615,6 +1772,23 @@ class MainActivity : Activity() {
                 return GeckoResult.deny()
             }
 
+            override fun onLoadError(session: GeckoSession, uri: String?, error: org.mozilla.geckoview.WebRequestError): GeckoResult<String>? {
+                val url = uri?.takeIf { it.startsWith("http", true) } ?: t.url.takeIf { it.isNotBlank() } ?: return null
+                if (t.session !== s) return null
+                val up = online()
+                if (current()) {
+                    t.failed = url; t.url = url; t.title = ""
+                    t.failedOffline = !up || error.code == org.mozilla.geckoview.WebRequestError.ERROR_OFFLINE
+                    t.reviving = false
+                    if (t === active) {
+                        refreshBar(); hideCover()
+                        // there's a copy on the phone: offer it
+                        Reader.saved(this@MainActivity).firstOrNull { sameUrl(it.url, url) }?.let { sv -> snack("You saved this page", "Read it" to { showReader(sv.url, sv.dir) }, 12_000) }
+                    }
+                }
+                return GeckoResult.fromValue(ErrorPage.uri(ErrorPage.html(ErrorPage.words(error.code, error.category, host(url), up), url, Ui.theme)))
+            }
+
             override fun onNewSession(session: GeckoSession, uri: String): GeckoResult<GeckoSession>? {
                 if (!current()) return null
                 val nt = Tab(uri)
@@ -1623,7 +1797,7 @@ class MainActivity : Activity() {
                 nt.desktop = t.desktop
                 nt.unprotected = t.unprotected   // checkout pop-ups follow the page that opened them
                 nt.group = t.group               // and stay in its group
-                tabs.add((tabs.indexOf(t) + 1).coerceIn(0, tabs.size), nt)
+                tabs.add((tabs.indexOf(t) + 1).coerceIn(tabs.count { it.pinned }, tabs.size), nt)
                 val ns = Gecko.newSession(t.desktop || (!t.private && prefs.desktopSites), t.private, !t.unprotected)
                 nt.session = ns
                 attach(nt, ns)
@@ -1647,7 +1821,7 @@ class MainActivity : Activity() {
                 if (!current()) { runCatching { response.body?.close() }; return }
                 val type = response.headers.entries.firstOrNull { it.key.equals("content-type", true) }?.value
                 if (Extensions.isXpi(response.uri, type)) { try { response.body?.close() } catch (_: Exception) { }; Extensions.installUrl(response.uri); return }
-                Downloads.save(this@MainActivity, response)
+                Downloads.save(this@MainActivity, response, hidden = t.private)
             }
             override fun onCloseRequest(session: GeckoSession) { if (current()) closeTabOnScreen(t) }
             override fun onCrash(session: GeckoSession) { if (t.session === s) recover(t) }
@@ -1683,6 +1857,7 @@ class MainActivity : Activity() {
         s.progressDelegate = object : GeckoSession.ProgressDelegate {
             override fun onPageStart(session: GeckoSession, url: String) {
                 if (t.session !== s) return
+                if (t.failed != null && url.startsWith("http") && url != t.failed) { t.failed = null; t.failedOffline = false }
                 if (t === active && !imeMoving) paintTop()
                 t.blocked.clear(); t.translated = false; t.pageLang = null
                 t.progress = 5; if (t === active) { refreshBar(); barScroll.reset(); if (!tucked) setMinimized(false) }
@@ -1695,7 +1870,7 @@ class MainActivity : Activity() {
                 if (t.session !== s) return
                 t.progress = 100
                 if (t === active) { refreshBar(); main.postDelayed({ if (t === active && grid == null) capture() }, 900) }
-                if (success && t.url.startsWith("http") && !t.private) {
+                if (success && t.failed == null && t.url.startsWith("http") && !t.private) {
                     history.putFront(Page(t.url, t.title))
                     historySaveSoon()
                 }
@@ -1797,10 +1972,12 @@ class MainActivity : Activity() {
             sheet != null && settingsParent != null -> settingsParent!!.invoke()
             sheet != null -> closeSheet()
             findBar.visibility == View.VISIBLE -> closeFind()
+            grid != null && gridPick != null -> endPick()
             grid != null -> closeGrid(active)
             glanceShown -> showGlance(false)
             urlField.hasFocus() -> hideKeyboard()
             t?.canGoBack == true -> t.session?.goBack()
+            t?.fromApp == true -> backToApp(t)
             t != null && t.parentId >= 0 && tabs.any { it.id == t.parentId } -> closeTabOnScreen(t)
             // nothing left to go back to on this page: go to the home screen instead of leaving the app
             t != null && t.url.isNotBlank() -> backToHome(t)
@@ -1824,7 +2001,8 @@ class MainActivity : Activity() {
             bookmarks.remove(t.url)
             Toast.makeText(this, "Bookmark removed", Toast.LENGTH_SHORT).show()
         } else {
-            bookmarks.addFront(Page(t.url, t.title))
+            val p = Page(t.url, t.title); bookmarks.addFront(p)
+            snack("Bookmarked", "Folder" to { pickFolder(p) { snack("Moved") } })
             starBtn.animate().scaleX(1.4f).scaleY(1.4f).setDuration(120).withEndAction {
                 starBtn.animate().scaleX(1f).scaleY(1f).setDuration(300).setInterpolator(Ui.bounce).start()
             }.start()
@@ -1900,8 +2078,11 @@ class MainActivity : Activity() {
         lp.bottomMargin = under; p.maxHeight = cap; p.requestLayout()
     }
 
+    private var readerVoice: ReadAloud? = null
+
     private fun closeSheet(animate: Boolean = true) {
         settingsParent = null
+        readerVoice?.close(); readerVoice = null
         studioRevert?.let { r -> studioRevert = null; r() }
         popupSession?.let { ps ->
             popupSession = null
@@ -1981,8 +2162,14 @@ class MainActivity : Activity() {
      * (they used to be built one by one before the sheet could appear), and there's a search box on top.
      */
     private fun showPages(title: String, list: PageList, empty: String, hint: String, under: (Page) -> String,
-                          action: Pair<String, () -> Unit>? = null, onOpen: (Page) -> Unit, onDelete: (Page) -> Unit) {
-        var query = ""; var shown: List<Page> = list.items.toList(); var turn = 0
+                          action: Pair<String, () -> Unit>? = null, onHold: ((Page) -> Unit)? = null, keep: ((Page) -> Boolean)? = null, chips: View? = null,
+                          onOpen: (Page) -> Unit, onDelete: (Page) -> Unit) = showPages(title, { list.items }, empty, hint, under, action, onHold, keep, chips, onOpen, onDelete)
+
+    private fun showPages(title: String, items: () -> List<Page>, empty: String, hint: String, under: (Page) -> String, action: Pair<String, () -> Unit>?,
+                          onHold: ((Page) -> Unit)?, keep: ((Page) -> Boolean)?, chips: View?, onOpen: (Page) -> Unit, onDelete: (Page) -> Unit) {
+        fun now() = items().let { if (keep == null) it.toList() else it.filter(keep) }
+        val total = now().size
+        var query = ""; var shown: List<Page> = now(); var turn = 0
         val note = Ui.text(this, "", 13f, color = Ui.SOFT).apply { setPadding(dp(12), dp(4), dp(12), dp(8)) }
         val adapter = object : android.widget.BaseAdapter() {
             override fun getCount() = shown.size
@@ -1993,20 +2180,23 @@ class MainActivity : Activity() {
                 val p = shown[i]
                 cell.bind(p, under(p))
                 cell.view.setOnClickListener { onOpen(p) }
+                if (onHold != null) cell.view.setOnLongClickListener { onHold(p); true }
                 return cell.view
             }
         }
         fun say() { note.text = if (shown.isNotEmpty()) hint else if (query.isNotBlank()) "Nothing matches \u201c${query.trim()}\u201d" else empty }
         fun refill() {
-            val q = query; val all = list.items.toList(); val my = ++turn
+            val q = query; val all = now(); val my = ++turn
             Find.pool.execute { val hit = Find.all(all, q); main.post { if (my == turn) { shown = hit; adapter.notifyDataSetChanged(); say() } } }
         }
         val view = android.widget.ListView(this).apply {
             this.adapter = adapter; divider = null; selector = android.graphics.drawable.ColorDrawable(0); isVerticalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER; isFastScrollEnabled = shown.size > 200
         }
-        showSheet(title, action, body = view) { top ->
-            if (list.items.size > 6) top.addView(EditText(this).apply {
+        val move = sheetAnimate; sheetAnimate = true
+        showSheet(title, action, animate = move, body = view) { top ->
+            chips?.let { top.addView(it) }
+            if (total > 6) top.addView(EditText(this).apply {
                 this.hint = "Search"; isSingleLine = true; textSize = 15f; setTextColor(Ui.TEXT); setHintTextColor(Ui.SOFT); typeface = Ui.typeface(false)
                 background = Ui.chip(this@MainActivity, radiusDp = 23f); setPadding(dp(18), dp(12), dp(18), dp(12))
                 imeOptions = EditorInfo.IME_ACTION_SEARCH or EditorInfo.IME_FLAG_NO_EXTRACT_UI
@@ -2017,12 +2207,14 @@ class MainActivity : Activity() {
                     override fun afterTextChanged(e: Editable?) { query = e?.toString() ?: ""; refill() }
                 })
             })
-            if (list.items.isEmpty()) buddy(top)
+            if (total == 0) buddy(top)
             top.addView(note); say()
         }
         pageDelete = { p -> onDelete(p); shown = shown.filter { it !== p }; adapter.notifyDataSetChanged(); say() }
     }
     private var pageDelete: (Page) -> Unit = {}
+    /** Off for one opening, when a list is only being redrawn. */
+    private var sheetAnimate = true
 
     private fun showParked() = showPages("Later · ${parked.items.size}", parked,
         "Nothing in Later. Swipe a tab sideways in the tab view to save it here, or let unused tabs move here on their own.",
@@ -2145,7 +2337,7 @@ class MainActivity : Activity() {
     /** Lays out a row for every few tabs the current chip and search allow. The cards themselves come from [buildRows]. */
     private fun fillGrid() {
         val box = gridRows ?: return
-        box.removeAllViews(); gridCards.clear(); gridFrames.clear(); gridLeft.clear()
+        box.removeAllViews(); gridCards.clear(); gridFrames.clear(); gridBits.clear(); gridLeft.clear()
         val shown = gridShown()
         if (shown.isEmpty()) {
             box.addView(Ui.text(this, if (gridQuery.isNotBlank()) "No tabs match \"${gridQuery.trim()}\"" else "No tabs here", 14f, color = Ui.SOFT).apply {
@@ -2210,7 +2402,7 @@ class MainActivity : Activity() {
             frame.addView(ph, 0, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
         // the round × is small, but the area you can tap around it isn't
-        frame.addView(FrameLayout(this).apply {
+        val close = FrameLayout(this).apply {
             contentDescription = "Close ${t.label}"; isClickable = true
             addView(Ui.text(this@MainActivity, "×", 18f, bold = true).apply {
                 gravity = Gravity.CENTER; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -2218,22 +2410,27 @@ class MainActivity : Activity() {
             }, FrameLayout.LayoutParams(dp(30), dp(30), Gravity.CENTER))
             // switches off like an old TV, then the others slide over to fill the gap
             setOnClickListener { CloseFx.run(card) { closeTab(t); afterGridClose(); closedNote(false) } }
-        }, FrameLayout.LayoutParams(dp(46), dp(46), Gravity.TOP or Gravity.END))
+        }
+        frame.addView(close, FrameLayout.LayoutParams(dp(46), dp(46), Gravity.TOP or Gravity.END))
+        val tick = Ui.text(this, "", 14f, bold = true, color = Ui.theme.bg).apply { gravity = Gravity.CENTER; setShadowLayer(0f, 0f, 0f, 0); visibility = View.GONE; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
+        frame.addView(tick, FrameLayout.LayoutParams(dp(30), dp(30), Gravity.TOP or Gravity.END).apply { setMargins(0, dp(8), dp(8), 0) })
         card.addView(frame, LinearLayout.LayoutParams(MATCH_PARENT, gridThumbH))
         val label = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(4), dp(6), dp(4), 0) }
         label.addView(Ui.siteBubble(this, t.url.ifBlank { "new" }, 20))
-        label.addView(Ui.text(this, t.label, 13f, bold = on).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(7), 0, 0, 0) })
+        label.addView(Ui.text(this, (if (t.pinned) "📌 " else "") + t.label, 13f, bold = on).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(7), 0, 0, 0) })
         card.addView(label, LinearLayout.LayoutParams(MATCH_PARENT, dp(28)))
-        card.setOnClickListener { closeGrid(t) }
-        card.setOnLongClickListener { groupMenu(t); true }
-        card.setOnTouchListener(Swipe(card) {
+        card.setOnClickListener { if (gridPick != null) togglePick(t) else closeGrid(t) }
+        card.setOnLongClickListener { if (gridPick != null) togglePick(t) else startPick(t); true }
+        val swipe = Swipe(card) {
             if (t in tabs) {
                 val park = !t.private && t.url.isNotBlank()
                 closeTab(t, park = park); afterGridClose(); closedNote(park)
             }
-        })
+        }
         gridFrames[t.id] = frame
         gridCards[t.id] = card
+        gridBits[t.id] = CardBits(frame, tick, close, swipe)
+        paintCard(t, animate = false)
         return card
     }
 
@@ -2256,6 +2453,12 @@ class MainActivity : Activity() {
         row.removeAllViews()
         fun add(v: View) = row.addView(v, LinearLayout.LayoutParams(WRAP_CONTENT, dp(36)).apply { marginEnd = dp(8) })
         add(gridChip("All ${tabs.size}", null))
+        val twice = doubles()
+        if (twice.isNotEmpty()) add(Ui.text(this, "⧉ Close ${twice.size} duplicate${if (twice.size == 1) "" else "s"}", 13f, bold = true, color = Ui.ACCENT).apply {
+            gravity = Gravity.CENTER; setPadding(dp(14), 0, dp(14), 0); minHeight = dp(36); background = Ui.chip(this@MainActivity, radiusDp = 18f)
+            contentDescription = "Close ${twice.size} tabs that are open twice"
+            setOnClickListener { val n = closeMany(doubles(), park = false); afterGridClose(); closedNote(false, n) }; Ui.squish(this)
+        })
         tabs.mapNotNull { it.group }.groupingBy { it }.eachCount().toSortedMap(String.CASE_INSENSITIVE_ORDER).forEach { (g, n) ->
             add(gridChip("$g $n", "g:$g") { groupChipMenu(g) })
         }
@@ -2268,21 +2471,113 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Long-press a tab: put it in one of your groups. */
-    private fun groupMenu(t: Tab) {
+    /** Puts tabs in one of your groups, or a new one. */
+    private fun groupMenu(list: List<Tab>) {
         val groups = tabs.mapNotNull { it.group }.distinct().sortedWith(String.CASE_INSENSITIVE_ORDER)
-        val items = ArrayList<String>(); val acts = ArrayList<() -> Unit>()
-        groups.forEach { g -> items += if (t.group == g) "$g  (current)" else g; acts += { t.group = g; groupsChanged() } }
-        items += "New group…"; acts += { askGroupName(null) { name -> t.group = name; groupsChanged() } }
-        if (t.group != null) { items += "Remove from ${t.group}"; acts += { t.group = null; groupsChanged() } }
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle(t.label)
-            .setItems(items.toTypedArray()) { _, w -> acts[w]() }.show()
+        fun put(name: String?) { list.forEach { it.group = name }; endPick(); groupsChanged() }
+        val acts = ArrayList<Pair<String, () -> Unit>>()
+        groups.filter { g -> list.any { it.group != g } }.forEach { g -> acts += g to { put(g) } }
+        acts += "New group" to { askGroupName(null) { put(it) } }
+        if (list.any { it.group != null }) acts += "Take out of ${list.mapNotNull { it.group }.distinct().singleOrNull() ?: "their groups"}" to { put(null) }
+        glassMenu(if (list.size == 1) list[0].label else "${list.size} tabs", acts)
+    }
+
+    // ---- picking several tabs
+
+    /** The tabs you've picked, or null when you're not picking. */
+    private var gridPick: LinkedHashSet<Tab>? = null
+    private var gridDock: LinearLayout? = null
+    private var pickDock: LinearLayout? = null
+    private var pickCount: TextView? = null
+    private var pickPin: TextView? = null
+    private class CardBits(val frame: FrameLayout, val tick: TextView, val close: View, val swipe: View.OnTouchListener)
+    private val gridBits = HashMap<Long, CardBits>()
+
+    private fun startPick(t: Tab) {
+        root.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        hideKeyboard()
+        gridPick = linkedSetOf(t); paintPick(animate = true)
+        swapDock(true)
+    }
+
+    private fun togglePick(t: Tab) {
+        val p = gridPick ?: return
+        if (!p.remove(t)) p.add(t)
+        root.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        if (p.isEmpty()) endPick() else paintPick(animate = true)
+    }
+
+    private fun endPick() {
+        if (gridPick == null) return
+        gridPick = null; paintPick(animate = true)
+        swapDock(false)
+    }
+
+    /** The search bar at the bottom turns into the buttons for what you picked, and back. */
+    private fun swapDock(picking: Boolean) {
+        val inn = (if (picking) pickDock else gridDock) ?: return
+        val out = (if (picking) gridDock else pickDock) ?: return
+        inn.animate().cancel(); out.animate().cancel()
+        inn.visibility = View.VISIBLE; inn.alpha = 0f; inn.translationY = dp(16).toFloat()
+        inn.animate().alpha(1f).translationY(0f).setDuration(260).setInterpolator(Ui.softBounce).withLayer().start()
+        out.animate().alpha(0f).translationY(dp(10).toFloat()).setDuration(140).setInterpolator(android.view.animation.AccelerateInterpolator()).withLayer().withEndAction { out.visibility = View.GONE }.start()
+    }
+
+    private fun paintPick(animate: Boolean = false) {
+        tabs.forEach { t -> paintCard(t, animate) }
+        val p = gridPick ?: return
+        pickCount?.text = "${p.size} picked"
+        pickPin?.let { it.contentDescription = if (p.all { t -> t.pinned }) "Unpin" else "Pin"; it.alpha = if (p.all { t -> t.pinned }) 0.55f else 1f }
+    }
+
+    private fun paintCard(t: Tab, animate: Boolean) {
+        val b = gridBits[t.id] ?: return; val card = gridCards[t.id] ?: return
+        val picking = gridPick != null; val on = gridPick?.contains(t) == true
+        b.close.visibility = if (picking || t.pinned) View.GONE else View.VISIBLE
+        b.tick.visibility = if (picking) View.VISIBLE else View.GONE
+        Icons.set(b.tick, if (on) "✓" else " ")
+        b.tick.background = android.graphics.drawable.GradientDrawable().apply { shape = android.graphics.drawable.GradientDrawable.OVAL; setColor(if (on) Ui.ACCENT else Color.parseColor("#8C000000")); setStroke(dp(2), Color.WHITE) }
+        val line = on || (!picking && t === active)
+        (b.frame.background as? android.graphics.drawable.GradientDrawable)?.setStroke(dp(if (line) 3 else 1), if (line) Ui.ACCENT else Color.parseColor("#40FFFFFF"))
+        card.setOnTouchListener(if (picking || t.pinned) null else b.swipe)
+        val to = if (on) 0.94f else 1f
+        if (animate) card.animate().scaleX(to).scaleY(to).setDuration(180).setInterpolator(Ui.softBounce).start() else { card.scaleX = to; card.scaleY = to }
+    }
+
+    private fun buildPickDock(): LinearLayout {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; visibility = View.GONE; isClickable = true
+            background = Ui.glass(this@MainActivity, 30f, 0xF8); setPadding(dp(8), 0, dp(8), 0); elevation = dp(11).toFloat()
+        }
+        fun b(icon: String, desc: String, act: (List<Tab>) -> Unit) = Ui.text(this, icon, 18f, bold = true).apply {
+            gravity = Gravity.CENTER; contentDescription = desc; background = Ui.chip(this@MainActivity, radiusDp = 22f)
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginStart = dp(6) }
+            setOnClickListener { gridPick?.toList()?.filter { it in tabs }?.takeIf { it.isNotEmpty() }?.let(act) }; Ui.squish(this)
+        }
+        bar.addView(Ui.text(this, "×", 18f).apply { gravity = Gravity.CENTER; contentDescription = "Stop picking"; layoutParams = LinearLayout.LayoutParams(dp(40), dp(44)); setOnClickListener { endPick() }; Ui.squish(this) })
+        // tap the count to pick everything showing
+        bar.addView(Ui.text(this, "", 14f, bold = true).apply {
+            pickCount = this; maxLines = 1; gravity = Gravity.CENTER_VERTICAL; contentDescription = "Pick all"
+            setOnClickListener { gridPick?.let { p -> val all = gridShown(); if (p.containsAll(all)) { p.clear(); endPick() } else { p.addAll(all); paintPick(animate = true) } } }
+        }, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+        bar.addView(b("📁", "Group") { groupMenu(it) })
+        bar.addView(b("📌", "Pin") { l -> val on = !l.all { it.pinned }; setPinned(l, on); gridPick = null; swapDock(false); rebuildGrid(); toast(if (on) "Pinned to the front" else "Unpinned") }.also { pickPin = it })
+        if (!privacyMode) bar.addView(b("⏸", "Move to Later") { closePicked(it, park = true) })
+        bar.addView(b("✕", "Close") { closePicked(it, park = false) }.apply { background = Ui.chip(this@MainActivity, Ui.ACCENT, 22f); setTextColor(Ui.theme.bg); setShadowLayer(0f, 0f, 0f, 0); Icons.set(this, "✕"); contentDescription = "Close" })
+        pickDock = bar
+        return bar
+    }
+
+    private fun closePicked(list: List<Tab>, park: Boolean) {
+        gridPick = null; swapDock(false)
+        val n = closeMany(list, park); afterGridClose(); if (n > 0) closedNote(park, n)
     }
 
     /** Long-press a group chip: rename it or take it apart (its tabs stay open). */
     private fun groupChipMenu(g: String) {
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle(g)
-            .setItems(arrayOf("Rename", "Ungroup (tabs stay open)")) { _, w ->
+            .setItems(arrayOf("Rename", "Ungroup (tabs stay open)", "Close these tabs")) { _, w ->
+                if (w == 2) { val n = closeMany(tabs.filter { it.group == g && !it.pinned }, park = false); afterGridClose(); if (n > 0) closedNote(false, n); return@setItems }
                 if (w == 0) askGroupName(g) { name ->
                     tabs.forEach { if (it.group == g) it.group = name }
                     if (gridFilter == "g:$g") gridFilter = "g:$name"
@@ -2405,9 +2700,10 @@ class MainActivity : Activity() {
             background = android.graphics.drawable.GradientDrawable().apply { shape = android.graphics.drawable.GradientDrawable.OVAL; setColor(Ui.ACCENT) }
             setOnClickListener { closeGrid(null); newTab("", select = true) }; Ui.squish(this)
         }, LinearLayout.LayoutParams(dp(44), dp(44)))
-        overlay.addView(bar, FrameLayout.LayoutParams(minOf(rootW - dp(32), dp(620)), dp(60), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+        gridPick = null; gridDock = bar
+        listOf(bar, buildPickDock()).forEach { overlay.addView(it, FrameLayout.LayoutParams(minOf(rootW - dp(32), dp(620)), dp(60), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
             bottomMargin = navInset + dp(12)
-        })
+        }) }
 
         root.addView(overlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         grid = overlay
@@ -2523,7 +2819,7 @@ class MainActivity : Activity() {
         if (t != null && t !in tabs) return
         val g = grid ?: return
         grid = null
-        gridFilter = null; gridQuery = ""; gridRows = null; gridChipRow = null; gridTitles = null; gridLater = null; gridLeft.clear()
+        gridFilter = null; gridQuery = ""; gridRows = null; gridChipRow = null; gridTitles = null; gridLater = null; gridLeft.clear(); gridPick = null; gridDock = null; pickDock = null; pickCount = null; pickPin = null; gridBits.clear()
         main.removeCallbacks(gridIdle)
         if (!animate) { g.animate().cancel(); root.removeView(g); return }
         hideKeyboard()
@@ -2534,9 +2830,70 @@ class MainActivity : Activity() {
         zoom(g, card, thumbOf(t), out = false) { removeTabTransition(g) }
     }
 
-    private fun showBookmarks() = showPages("Bookmarks · ${bookmarks.items.size}", bookmarks,
-        "Tap the bookmark icon in the bar to save a page.", "Swipe to delete", { it.site },
-        onOpen = { p -> closeSheet(); load(p.url) }, onDelete = { bookmarks.remove(it.url); refreshBar() })
+    /** Which bookmark folder is showing: null = all of them, "" = the ones without a folder. */
+    private var bookmarkFolder: String? = null
+
+    private fun bookmarkFolders() = bookmarks.items.mapNotNull { it.folder.ifBlank { null } }.distinct().sortedWith(String.CASE_INSENSITIVE_ORDER)
+
+    private fun showBookmarks(animate: Boolean = true) {
+        val folders = bookmarkFolders()
+        if (bookmarkFolder != null && bookmarkFolder != "" && bookmarkFolder !in folders) bookmarkFolder = null
+        val f = bookmarkFolder
+        val loose = bookmarks.items.count { it.folder.isBlank() }
+        val picks = if (folders.isEmpty()) null else chips(
+            listOf("all" to "All ${bookmarks.items.size}") + folders.map { n -> "f:$n" to "📁 $n ${bookmarks.items.count { it.folder == n }}" } + (if (loose > 0) listOf("none" to "No folder $loose") else emptyList()),
+            when (f) { null -> "all"; "" -> "none"; else -> "f:$f" }) { id -> bookmarkFolder = when (id) { "all" -> null; "none" -> ""; else -> id.substring(2) }; showBookmarks(false) }
+        sheetAnimate = animate
+        showPages(if (f.isNullOrEmpty()) "Bookmarks" else f, bookmarks,
+            if (f == null) "Tap the bookmark icon in the bar to save a page." else "Nothing in here.", "Swipe to delete · hold to rename or move", { p -> if (f == null && p.folder.isNotBlank()) "${p.site} · ${p.folder}" else p.site },
+            action = if (f.isNullOrEmpty()) null else "✎ Folder" to { folderMenu(f) },
+            onHold = { p -> bookmarkMenu(p) }, keep = { p -> f == null || p.folder == f }, chips = picks,
+            onOpen = { p -> closeSheet(); load(p.url) }, onDelete = { bookmarks.remove(it.url); refreshBar() })
+    }
+
+    private fun bookmarkMenu(p: Page) {
+        root.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        val acts = listOf<Pair<String, () -> Unit>>(
+            "Open in new tab" to { closeSheet(); newTab(p.url, select = true); Unit },
+            "Rename" to { askText("Rename bookmark", p.label, "Name", 200) { name -> bookmarks.swap(p, p.copy(title = name)); showBookmarks(false) } },
+            (if (p.folder.isBlank()) "Put in a folder" else "Move to another folder") to { pickFolder(p) },
+            "Copy link" to { copy(p.url) },
+            "Delete" to { bookmarks.remove(p.url); refreshBar(); showBookmarks(false) })
+        glassMenu(p.label.take(60), acts)
+    }
+
+    private fun pickFolder(p: Page, then: () -> Unit = { showBookmarks(false) }) {
+        fun put(name: String) { bookmarks.items.firstOrNull { it.url == p.url }?.let { bookmarks.swap(it, it.copy(folder = name)) }; then() }
+        val acts = ArrayList<Pair<String, () -> Unit>>()
+        bookmarkFolders().filter { it != p.folder }.forEach { n -> acts += n to { put(n) } }
+        acts += "New folder" to { askText("New folder", "", "Recipes, Work", 40) { put(it) } }
+        if (p.folder.isNotBlank()) acts += "Take out of ${p.folder}" to { put("") }
+        glassMenu("Which folder?", acts)
+    }
+
+    private fun folderMenu(f: String) = glassMenu(f, listOf(
+        "Rename folder" to { askText("Rename folder", f, "Name", 40) { name -> refolder(f, name); bookmarkFolder = name; showBookmarks(false) } },
+        "Remove folder, keep its bookmarks" to { refolder(f, ""); bookmarkFolder = null; showBookmarks(false) }))
+
+    private fun refolder(from: String, to: String) { bookmarks.items.forEachIndexed { i, b -> if (b.folder == from) bookmarks.items[i] = b.copy(folder = to) }; bookmarks.save() }
+
+    /** A short list of choices in Connectable's own glass, for anything you hold. */
+    private fun glassMenu(title: String, acts: List<Pair<String, () -> Unit>>) {
+        val d = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle(title)
+            .setItems(acts.map { it.first }.toTypedArray()) { _, w -> acts[w].second() }.create()
+        d.window?.setBackgroundDrawable(Ui.glass(this, 26f, 0xFA)); d.show()
+    }
+
+    private fun askText(title: String, value: String, hint: String, max: Int, message: String? = null, done: (String) -> Unit) {
+        val field = EditText(this).apply { setText(value); this.hint = hint; isSingleLine = true; selectAll() }
+        val box = FrameLayout(this).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(field) }
+        val d = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle(title).setMessage(message).setView(box)
+            .setPositiveButton("Save") { _, _ -> field.text.toString().trim().take(max).takeIf { it.isNotEmpty() }?.let(done) }
+            .setNegativeButton("Cancel", null).create()
+        d.window?.setBackgroundDrawable(Ui.glass(this, 26f, 0xFA))
+        d.window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+        d.show(); field.requestFocus()
+    }
 
     private fun showHistory() = showPages("History", history, "Nothing yet.", "Swipe to delete", { "${it.site} · ${ago(it.time)}" },
         action = "Clear" to {
@@ -2625,6 +2982,30 @@ class MainActivity : Activity() {
         }
         top.addView(btn("✕", "Close reader") { closeSheet() })
         top.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        // reading out loud: play or pause, and how fast
+        val spoken = ArrayList<TextView>()
+        fun light(i: Int) { spoken.forEachIndexed { k, v -> v.background = if (k == i) Ui.chip(this, (Ui.ACCENT and 0xFFFFFF) or 0x2E000000, 12f) else null } }
+        val speed = btn("1×", "Reading speed") { }.apply { visibility = View.GONE }
+        val listen = btn("🔊", "Read out loud") { }.apply { visibility = View.GONE }
+        fun rateText() = (if (prefs.voiceRate % 1f == 0f) prefs.voiceRate.toInt().toString() else prefs.voiceRate.toString()) + "×"
+        speed.setOnClickListener {
+            val all = listOf(0.8f, 1f, 1.25f, 1.5f, 2f); prefs.voiceRate = all[(all.indexOf(prefs.voiceRate) + 1) % all.size]
+            speed.text = rateText(); readerVoice?.rate = prefs.voiceRate
+        }
+        listen.setOnClickListener {
+            val v = readerVoice
+            if (v != null && v.playing) { v.pause(); return@setOnClickListener }
+            Icons.set(listen, "‖"); listen.contentDescription = "Pause"; speed.text = rateText(); speed.visibility = View.VISIBLE
+            if (v != null) { v.play(); return@setOnClickListener }
+            readerVoice = ReadAloud(this, spoken.map { it.text.toString().removePrefix("•  ") }, prefs.voiceRate, onPart = { i ->
+                light(i)
+                val at = spoken.getOrNull(i) ?: return@ReadAloud
+                val y = at.top - scroll.height / 3
+                if (at.top < scroll.scrollY + dp(80) || at.bottom > scroll.scrollY + scroll.height - dp(80)) scroll.smoothScrollTo(0, y.coerceAtLeast(0))
+            }, onStop = { done -> Icons.set(listen, "🔊"); listen.contentDescription = "Read out loud"; if (done) light(-1) }, onFail = { Icons.set(listen, "🔊"); toast("Your phone's reading voice isn't set up"); readerVoice?.close(); readerVoice = null })
+            readerVoice!!.play(0)
+        }
+        top.addView(speed); top.addView(listen)
         top.addView(btn("A−", "Smaller text") { resize(-1) })
         top.addView(btn("A+", "Bigger text") { resize(1) })
         page.addView(top, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
@@ -2645,7 +3026,7 @@ class MainActivity : Activity() {
                 }
                 val size = prefs.readerSize.toFloat()
                 fun add(v: TextView, scale: Float, topGap: Int) {
-                    v.tag = scale; v.textSize = size * scale; texts += v
+                    v.tag = scale; v.textSize = size * scale; texts += v; spoken += v
                     v.setTextIsSelectable(true)
                     col.addView(v, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = topGap })
                 }
@@ -2679,6 +3060,7 @@ class MainActivity : Activity() {
                         }
                     }
                 }
+                listen.visibility = View.VISIBLE
                 col.addView(Ui.text(this, "Open the full page ›", 14f, bold = true, color = Ui.ACCENT).apply {
                     setPadding(0, dp(30), 0, dp(10))
                     setOnClickListener { closeSheet(); if (saved != null) load(url) }
@@ -2874,6 +3256,88 @@ class MainActivity : Activity() {
         notifyPromptPending = true
         requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFY)
         return true
+    }
+
+    // ============================================================ downloads
+
+    private var downloadList: LinearLayout? = null
+    private val downloadBars = HashMap<Long, Pair<View, TextView>>()
+
+    private fun showDownloads(animate: Boolean = true) {
+        askNotifyOnce()
+        showSheet("Downloads", animate = animate, action = "All files" to {
+            try { startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Exception) { toast("No files app found") }
+        }, secondary = if (Downloads.items.any { it.state != Downloads.State.RUNNING }) "Clear list" to { Downloads.forgetAll() } else null) { list ->
+            downloadList = list; fillDownloads(list)
+        }
+    }
+
+    private fun fillDownloads(list: LinearLayout) {
+        list.removeAllViews(); downloadBars.clear()
+        if (Downloads.items.isEmpty()) {
+            buddy(list)
+            list.addView(Ui.text(this, "Files you download show up here. They're saved in your phone's Downloads folder.", 13.5f, color = Ui.SOFT).apply { setPadding(dp(12), dp(8), dp(12), dp(12)) })
+            return
+        }
+        list.addView(Ui.text(this, "Swipe to take one off this list. The file stays on your phone. Hold to share.", 12.5f, color = Ui.SOFT).apply { setPadding(dp(12), 0, dp(12), dp(6)) })
+        Downloads.items.take(80).forEach { list.addView(downloadRow(it)) }
+    }
+
+    private fun downloadRow(d: Downloads.Item): View {
+        val on = d.state == Downloads.State.RUNNING
+        val r = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; isClickable = true; setPadding(dp(12), dp(10), dp(6), dp(10))
+            background = Ui.chip(this@MainActivity, radiusDp = 20f)
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(6), dp(4), dp(6), dp(4)) }
+        }
+        r.addView(Ui.text(this, when { d.type.startsWith("image/") -> "🖼"; d.type.endsWith("pdf") -> "⎙"; else -> "📄" }, 18f).apply { gravity = Gravity.CENTER; layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(10) } })
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        col.addView(Ui.text(this, d.name, 15f, bold = true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE })
+        val note = Ui.text(this, downloadNote(d), 12.5f, color = if (d.state == Downloads.State.FAILED) Color.parseColor("#F5A524") else Ui.SOFT).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(0, dp(2), 0, 0) }
+        col.addView(note)
+        if (on) {
+            val fill = View(this).apply { background = Ui.chip(this@MainActivity, Ui.ACCENT, 3f); pivotX = 0f; scaleX = d.percent.coerceAtLeast(0) / 100f }
+            col.addView(FrameLayout(this).apply { background = Ui.chip(this@MainActivity, Color.parseColor("#33FFFFFF"), 3f); addView(fill, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT)); visibility = if (d.size > 0) View.VISIBLE else View.GONE },
+                LinearLayout.LayoutParams(MATCH_PARENT, dp(5)).apply { topMargin = dp(8) })
+            downloadBars[d.id] = fill to note
+        }
+        r.addView(col, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        val again = d.state == Downloads.State.FAILED && d.from.startsWith("http")
+        r.addView(Ui.text(this, if (again) "⟳" else if (on) "×" else "›", 18f, bold = true).apply {
+            gravity = Gravity.CENTER; layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)); contentDescription = if (again) "Try again" else if (on) "Stop" else "Open"
+            setOnClickListener { if (again) Downloads.again(this@MainActivity, d) else if (on) Downloads.stop(d) else openDownload(d) }
+        })
+        r.setOnClickListener { if (again) Downloads.again(this, d) else if (!on) openDownload(d) }
+        r.setOnLongClickListener { if (d.uri != null) shareDownload(d); true }
+        r.setOnTouchListener(Swipe(r) { Downloads.forget(d) })
+        return r
+    }
+
+    private fun downloadNote(d: Downloads.Item) = when (d.state) {
+        Downloads.State.RUNNING -> if (d.size > 0) "${Downloads.sizeText(d.got)} of ${Downloads.sizeText(d.size)} · ${d.percent}%" else if (d.got > 0) Downloads.sizeText(d.got) else "Starting"
+        Downloads.State.FAILED -> if (d.from.startsWith("http")) "Didn't finish · tap to try again" else "Didn't finish"
+        Downloads.State.DONE -> listOf(Downloads.sizeText(d.size), if (d.from.isBlank()) "" else host(d.from), ago(d.time)).filter { it.isNotBlank() }.joinToString(" · ")
+    }
+
+    /** One file got further along, or (null) the list itself changed. */
+    private fun downloadsMoved(d: Downloads.Item?) {
+        val list = downloadList?.takeIf { it.isAttachedToWindow } ?: return
+        if (d == null) { fillDownloads(list); return }
+        val (fill, note) = downloadBars[d.id] ?: return
+        note.text = downloadNote(d)
+        if (d.size > 0) fill.animate().scaleX(d.percent / 100f).setDuration(240).setInterpolator(android.view.animation.LinearInterpolator()).start()
+    }
+
+    private fun openDownload(d: Downloads.Item) {
+        val i = Downloads.openIntent(d) ?: return
+        val gone = try { contentResolver.openFileDescriptor(Uri.parse(d.uri), "r")?.close(); false } catch (_: Exception) { true }
+        if (gone) { toast("That file isn't on your phone any more"); return }
+        try { startActivity(i) } catch (_: Exception) { toast("No app on your phone opens this kind of file") }
+    }
+
+    private fun shareDownload(d: Downloads.Item) {
+        root.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        try { startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType(d.type).putExtra(Intent.EXTRA_STREAM, Uri.parse(d.uri)).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), null)) } catch (_: Exception) { }
     }
 
     // ============================================================ swipe down to refresh
@@ -3165,8 +3629,7 @@ class MainActivity : Activity() {
         acts += Triple("☆", "Bookmarks") { showBookmarks(); Unit }
         acts += Triple("↺", "History") { showHistory(); Unit }
         acts += Triple("⇩", "Downloads") {
-            closeSheet()
-            try { startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Exception) { toast("No downloads app found") }
+            showDownloads()
         }
         acts += Triple("📚", "Saved") { showOffline(); Unit }
         acts += Triple("✨", "Autofill") { showAutofill(); Unit }
@@ -3486,10 +3949,10 @@ class MainActivity : Activity() {
         val t = active
         val siteHost = t?.url?.let { host(it) } ?: ""
         return listOf(
-            Cat("search", "⌕", Color.parseColor("#5B6FA8"), "Search", "search engine google bing duckduckgo suggestions") {
+            Cat("search", "⌕", Color.parseColor("#5B6FA8"), "Search", "search engine google bing duckduckgo suggestions shortcuts youtube reddit wikipedia amazon") {
                 "${prefs.engineName} · suggestions ${if (prefs.suggestions) "on" else "off"}"
             },
-            Cat("pages", "▤", Color.parseColor("#4F8A7E"), "Pages", "dark mode text size reader padding unfolded zoom font") {
+            Cat("pages", "▤", Color.parseColor("#4F8A7E"), "Pages", "dark mode text size reader padding unfolded zoom pinch font") {
                 listOf(when (prefs.darkMode) { "force" -> "Force dark"; "dark" -> "Dark sites"; else -> "Dark off" }, "text ${prefs.textSize}%",
                     if (t != null && siteHost.isNotBlank() && site(t, "text") > 0) "$siteHost ${site(t, "text")}%" else "", "side padding ${prefs.unfoldedPad}%")
                     .filter { it.isNotBlank() }.joinToString(" · ")
@@ -3501,8 +3964,8 @@ class MainActivity : Activity() {
             Cat("privacy", "🔒", Color.parseColor("#B04A5A"), "Privacy & security", "privacy blocker ublock ads trackers tracking protection strict cookies cookie pop-ups gpc clear data fire history") {
                 listOf(if (prefs.adBlock) "uBlock on" else "Blocker off", if (prefs.strictTracking) "Strict" else "Standard", if (prefs.cookieDecline) "cookie pop-ups declined" else "").filter { it.isNotBlank() }.joinToString(" · ")
             },
-            Cat("autofill", "✨", Color.parseColor("#7A5AA0"), "Passwords & autofill", "autofill name email address passwords logins") {
-                (if (Autofill.enabled) "On" else "Off") + " · ${Autofill.load().size} saved"
+            Cat("autofill", "🔑", Color.parseColor("#7A5AA0"), "Signing in & autofill", "autofill name email address passwords logins sign in signed bitwarden fingerprint remember") {
+                listOf(if (prefs.staySignedIn) "Stays signed in" else "", "${Logins.count} sign-in${if (Logins.count == 1) "" else "s"}", if (Autofill.enabled) "autofill on" else "autofill off").filter { it.isNotBlank() }.joinToString(" · ")
             },
             Cat("look", "🎨", Color.parseColor("#C0606E"), "Look & feel", "theme studio colors menu style arc pop-over home background photos wallpaper glass") {
                 listOf("Theme: ${Ui.theme.name}", "menu: " + when (prefs.menuStyle) { "arc" -> "thumb arc"; "pop" -> "corner pop-over"; else -> "full panel" },
@@ -3512,7 +3975,7 @@ class MainActivity : Activity() {
                 val n = Extensions.mine.size
                 if (n == 0) "Add Firefox add-ons" else "$n added · ${Extensions.mine.count { it.metaData.enabled }} on"
             },
-            Cat("app", "⇩", Color.parseColor("#5A6470"), "Import, downloads & updates", "import edge chrome bookmarks default browser downloads updates version build") {
+            Cat("app", "⇩", Color.parseColor("#5A6470"), "Backup, import & updates", "import edge chrome bookmarks default browser downloads updates version build backup back up restore") {
                 "Build ${Updater.installedBuild(this)}" + (if (isDefaultBrowser()) " · default browser ✓" else "")
             },
         )
@@ -3648,6 +4111,12 @@ class MainActivity : Activity() {
                     list.addView(chips(Prefs.engineNames.toList(), prefs.engine) { prefs.engine = it; refreshBar(); refreshHome(); again() })
                     section(list, "SEARCH SUGGESTIONS")
                     list.addView(chips(listOf("on" to "On", "off" to "Off"), if (prefs.suggestions) "on" else "off") { prefs.suggestions = it == "on"; again() })
+                    section(list, "SHORTCUTS")
+                    list.addView(Ui.text(this, "Type the short word, a space, then what you want. \u201cyt cats\u201d searches YouTube for cats.", 13f, color = Ui.SOFT).apply { setPadding(dp(14), dp(2), dp(14), dp(6)) })
+                    list.addView(settingsRow("＋", Color.parseColor("#5B6FA8"), "Add your own", "Any site with a search box") { addSearchKey() })
+                    val own = prefs.searchKeys
+                    own.forEach { k -> list.addView(pageRow(Ui.siteBubble(this, k.url, 32), "${k.key} · ${k.name}", host(k.url), onClick = { addSearchKey(k) }, onSwipe = { prefs.searchKeys = prefs.searchKeys.filter { it.key != k.key } })) }
+                    prefs.allSearchKeys.drop(own.size).forEach { k -> list.addView(pageRow(Ui.siteBubble(this, k.url, 32), "${k.key} · ${k.name}", host(k.url), onClick = { closeSheet(); newTab("", select = true); urlField.requestFocus(); urlField.setText("${k.key} "); urlField.setSelection(urlField.text.length); showKeyboard() }, onSwipe = null)) }
                 }
                 "pages" -> {
                     section(list, "DARK MODE")
@@ -3667,6 +4136,8 @@ class MainActivity : Activity() {
                             setSite(t, "text", it.toInt(), siteHost); applySite(); again()
                         })
                     }
+                    section(list, "PINCH TO ZOOM ON EVERY SITE")
+                    list.addView(chips(listOf("on" to "On", "off" to "Let sites decide"), if (prefs.pinchZoom) "on" else "off") { prefs.pinchZoom = it == "on"; runtime.settings.setForceUserScalableEnabled(prefs.pinchZoom); again() })
                     section(list, "SIDE PADDING WHEN UNFOLDED")
                     list.addView(chips(listOf("0" to "None", "5" to "5%", "10" to "10%", "15" to "15%", "20" to "20%", "25" to "25%"), prefs.unfoldedPad.toString()) {
                         prefs.unfoldedPad = it.toInt(); applyPagePad(); again()
@@ -3720,12 +4191,25 @@ class MainActivity : Activity() {
                     list.addView(settingsRow("🔥", Color.parseColor("#C0602E"), "Fire", "Close every tab and wipe everything at once") { closeSheet(); confirmFire() })
                 }
                 "autofill" -> {
-                    section(list, "PASSWORDS")
-                    val svc = passwordService()
-                    list.addView(settingsRow("🔒", Color.parseColor("#3C7A5A"), if (svc == null) "Passwords: off" else "Passwords: $svc",
-                        if (svc?.contains("Google") == true) "Tap a sign-in box and pick a saved password from the keyboard" else "Tap to use Google Password Manager") {
-                        usePasswordService(svc?.contains("Google") == true)
+                    section(list, "STAY SIGNED IN")
+                    list.addView(chips(listOf("on" to "On", "off" to "Off"), if (prefs.staySignedIn) "on" else "off") { prefs.staySignedIn = it == "on"; Stay.sync(this, runtime); again() })
+                    list.addView(Ui.text(this, "Your phone closes apps you're not using. With this on, websites don't forget you when that happens. Signing out of a site still works, and Privacy mode always forgets.", 12.5f, color = Ui.SOFT).apply { setPadding(dp(14), 0, dp(14), dp(6)) })
+                    section(list, "REMEMBERED SIGN-INS")
+                    list.addView(chips(listOf("on" to "Offer to remember", "off" to "Don't ask"), if (prefs.rememberLogins) "on" else "off") { prefs.rememberLogins = it == "on"; again() })
+                    list.addView(settingsRow("🔑", Color.parseColor("#7A5AA0"), "Your sign-ins", if (Logins.count == 0) "None yet" else "${Logins.count} saved, locked on this phone") { showLogins() })
+                    list.addView(settingsRow("⇩", Color.parseColor("#5B6FA8"), "Bring them in from Bitwarden or Edge", "From an exported CSV file") { closeSheet(); pickImport() })
+                    section(list, "ASK FOR MY FINGERPRINT")
+                    list.addView(chips(listOf("always" to "Every time", "15" to "Once every 15 minutes", "never" to "Never"), prefs.loginLock) {
+                        // turning the lock down needs the lock itself
+                        if (it != "always" && prefs.loginLock != it) askOwner("Change the lock", "For your remembered sign-ins") { prefs.loginLock = it; Logins.lock(); again() } else { prefs.loginLock = it; Logins.lock(); again() }
                     })
+                    section(list, "PASSWORD APP")
+                    val svc = passwordService()
+                    list.addView(settingsRow("🔒", Color.parseColor("#3C7A5A"), svc ?: "None picked",
+                        if (svc == null) "Tap to pick one in Android's settings" else "Its logins show on your keyboard at a sign-in box") {
+                        if (svc == null) pickPasswordService() else try { startActivity(packageManager.getLaunchIntentForPackage(passwordPackage()!!)) } catch (_: Exception) { pickPasswordService() }
+                    })
+                    if (svc != null) list.addView(settingsRow("⇄", Color.parseColor("#5A6470"), "Use a different password app", "Opens Android's settings") { pickPasswordService() })
                     section(list, "AUTOFILL · NAME, EMAIL, ADDRESS")
                     list.addView(chips(listOf("on" to "On", "off" to "Off"), if (Autofill.enabled) "on" else "off") {
                         Autofill.enabled = it == "on"; if (it == "off") hideFillStrip(); again()
@@ -3740,10 +4224,10 @@ class MainActivity : Activity() {
                             else startActivityForResult(rm.createRequestRoleIntent(android.app.role.RoleManager.ROLE_BROWSER), 14)
                         } catch (_: Exception) { startActivity(Intent(android.provider.Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)) }
                     })
-                    list.addView(settingsRow("⇩", Color.parseColor("#5B6FA8"), "Import", "Bookmarks and history from Edge or Chrome") { closeSheet(); pickImport() })
+                    list.addView(settingsRow("💾", Color.parseColor("#7A5AA0"), "Back up", "Bookmarks, tabs, themes and settings in one file") { askBackup() })
+                    list.addView(settingsRow("⇩", Color.parseColor("#5B6FA8"), "Restore or import", "A backup, or bookmarks and history from Edge or Chrome") { closeSheet(); pickImport() })
                     list.addView(settingsRow("⬇", Color.parseColor("#4F8A7E"), "Downloads", "Files you've saved") {
-                        closeSheet()
-                        try { startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Exception) { toast("No downloads app found") }
+                        showDownloads()
                     })
                     list.addView(settingsRow("⬆", Color.parseColor("#5A6470"), "Updates", "You're on build ${Updater.installedBuild(this)} · tap to check") { checkUpdateNow() })
                 }
@@ -5029,7 +5513,7 @@ class MainActivity : Activity() {
         // Parked + downloads
         run {
             val c = glanceCard("PARKED & DOWNLOADS", "Downloads" to {
-                try { startActivity(Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Exception) { }
+                showDownloads()
             })
             if (parked.items.isEmpty()) glanceLine(c, "Nothing in Later", "Swipe a tab sideways in the tab view to save it for later.")
             parked.items.take(3).forEach { p -> glanceLine(c, p.label, "${host(p.url)} · saved ${ago(p.time)}") { showGlance(false); parked.remove(p.url); active?.title = p.title; load(p.url) } }
@@ -5100,19 +5584,18 @@ class MainActivity : Activity() {
     // ============================================================ passwords (Android autofill)
 
     /** Which app fills passwords on this phone (Android's autofill service), by name; null if none. */
-    private fun passwordService(): String? = try {
-        val cn = getSystemService(android.view.autofill.AutofillManager::class.java)?.autofillServiceComponentName
-        cn?.let { c ->
-            if (c.packageName == "com.google.android.gms") "Google Password Manager"
-            else packageManager.getApplicationLabel(packageManager.getApplicationInfo(c.packageName, 0)).toString()
-        }
-    } catch (_: Exception) { null }
+    private fun passwordPackage(): String? = try { getSystemService(android.view.autofill.AutofillManager::class.java)?.autofillServiceComponentName?.packageName } catch (_: Exception) { null }
 
-    /** Asks Android to make Google Password Manager the autofill service, or opens the setting to pick one. */
-    private fun usePasswordService(alreadyGoogle: Boolean) {
+    private fun passwordService(): String? = passwordPackage()?.let { p ->
+        if (p == "com.google.android.gms") "Google Password Manager"
+        else try { packageManager.getApplicationLabel(packageManager.getApplicationInfo(p, 0)).toString() } catch (_: Exception) { "Your password app" }
+    }
+
+    /** Android's own page for picking a password app. */
+    private fun pickPasswordService() {
         val tries = buildList {
-            if (!alreadyGoogle) add(Intent(android.provider.Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE, Uri.parse("package:com.google.android.gms")))
             if (android.os.Build.VERSION.SDK_INT >= 34) add(Intent(android.provider.Settings.ACTION_CREDENTIAL_PROVIDER))
+            add(Intent(android.provider.Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE, Uri.parse("package:$packageName")))
             add(Intent(android.provider.Settings.ACTION_SETTINGS))
         }
         for (i in tries) { try { startActivity(i); return } catch (_: Exception) { } }
@@ -5126,7 +5609,115 @@ class MainActivity : Activity() {
         GeckoResult<GeckoSession.PromptDelegate.PromptResponse>>? = null
     private var fillMutedFor: String? = null
     private var lastIme = 0
-    private val hideFillLater = Runnable { fillSession = null; if (geckoFill == null) hideFillStrip() }
+    private val hideFillLater = Runnable { fillSession = null; if (geckoFill == null && loginFill == null) hideFillStrip() }
+
+    /** The page has a sign-in box in focus, and these are the sign-ins that fit it. */
+    private class LoginFill(val s: GeckoSession, val req: GeckoSession.PromptDelegate.AutocompleteRequest<org.mozilla.geckoview.Autocomplete.LoginSelectOption>,
+                            val r: GeckoResult<GeckoSession.PromptDelegate.PromptResponse>, val list: List<Logins.Login>)
+    private var loginFill: LoginFill? = null
+    /** Your fingerprint is being asked for, which hides the keyboard for a moment: keep the strip and the request alive. */
+    private var askingOwner = false
+    /** Picked and unlocked, but the page let go of its box meanwhile: goes in when it asks again. */
+    private var loginNext: Pair<String, Long>? = null
+
+    fun loginGecko(s: GeckoSession, req: GeckoSession.PromptDelegate.AutocompleteRequest<org.mozilla.geckoview.Autocomplete.LoginSelectOption>, r: GeckoResult<GeckoSession.PromptDelegate.PromptResponse>) {
+        dropLogin()
+        val list = req.options.mapNotNull { Logins.byId(it.value.guid) }.distinctBy { it.id }.sortedByDescending { it.used }
+        if (list.isEmpty() || s !== active?.session || (fillMutedFor != null && fillMutedFor == host(currentUrl()))) { r.complete(req.dismiss()); return }
+        loginFill = LoginFill(s, req, r, list)
+        main.removeCallbacks(hideFillLater)
+        val next = loginNext; loginNext = null
+        list.firstOrNull { it.id == next?.first && android.os.SystemClock.elapsedRealtime() - next!!.second < 20_000 }?.let { finishLogin(it); return }
+        showFillStrip()
+    }
+
+    fun loginGeckoGone(req: GeckoSession.PromptDelegate.AutocompleteRequest<*>) {
+        if (loginFill?.req !== req) return
+        loginFill = null
+        if (fillSession == null && geckoFill == null && !askingOwner) hideFillStrip()
+    }
+
+    private fun dropLogin() { val l = loginFill ?: return; loginFill = null; try { l.r.complete(l.req.dismiss()) } catch (_: Exception) { } }
+
+    private fun doLogin(l: Logins.Login) {
+        if (!Logins.locked(prefs.loginLock)) { finishLogin(l); return }
+        askingOwner = true
+        askOwner("Sign in to ${l.site}", l.user.ifBlank { "Fill your password" }, onNo = { askingOwner = false }) { askingOwner = false; Logins.unlocked(); finishLogin(l) }
+    }
+
+    /** The only place a real password goes to a page: you tapped this sign-in, on this page. */
+    private fun finishLogin(l: Logins.Login) {
+        val f = loginFill
+        if (f == null) { loginNext = l.id to android.os.SystemClock.elapsedRealtime(); hideFillStrip(); toast("Tap the box again to fill it"); return }
+        loginFill = null
+        try { f.r.complete(f.req.confirm(org.mozilla.geckoview.Autocomplete.LoginSelectOption(Autofill.entry(l, l.pass)))) } catch (_: Exception) { }
+        Logins.markUsed(l.id)
+        hideFillStrip()
+    }
+
+    private var loginCard: View? = null
+    private fun dropLoginCard() { loginCard?.let { v -> loginCard = null; v.animate().alpha(0f).translationY(dp(12).toFloat()).setDuration(160).withEndAction { root.removeView(v) }.start() } }
+
+    /** After you sign in somewhere: a small card asks whether to remember it. It never gets in the way of the page. */
+    fun offerLogin(s: GeckoSession, origin: String, user: String, pass: String) {
+        val t = tabs.firstOrNull { it.session === s } ?: return
+        if (t.private || !prefs.rememberLogins || pass.isBlank() || pass == Logins.HIDDEN || Logins.isNever(origin)) return
+        if (Logins.knows(origin, user, pass)) return
+        val update = Logins.forDomain(host(origin)).any { it.user == user }
+        loginCard?.let { root.removeView(it) }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; isClickable = true; background = Ui.glass(this@MainActivity, 26f, 0xFA); elevation = dp(18).toFloat(); setPadding(dp(18), dp(16), dp(12), dp(12))
+        }
+        card.addView(Ui.text(this, "🔑  " + if (update) "Update this password?" else "Remember this sign-in?", 16f, bold = true))
+        card.addView(Ui.text(this, listOf(user, host(origin)).filter { it.isNotBlank() }.joinToString(" · "), 13.5f, color = Ui.SOFT).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE; setPadding(0, dp(4), dp(6), dp(12)) })
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END }
+        fun b(label: String, strong: Boolean, act: () -> Unit) = row.addView(Ui.text(this, label, 14f, bold = true, color = if (strong) Ui.theme.bg else Ui.TEXT).apply {
+            gravity = Gravity.CENTER; background = Ui.chip(this@MainActivity, if (strong) Ui.ACCENT else Color.parseColor("#2EFFF1DC"), 20f); setPadding(dp(16), 0, dp(16), 0)
+            if (strong) setShadowLayer(0f, 0f, 0f, 0)
+            setOnClickListener { dropLoginCard(); act() }; Ui.squish(this)
+        }, LinearLayout.LayoutParams(WRAP_CONTENT, dp(42)).apply { marginStart = dp(8) })
+        if (!update) b("Never here", false) { Logins.setNever(origin); toast("Won't ask on ${host(origin)} again") }
+        b("Not now", false) { }
+        b(if (update) "Update" else "Remember", true) { toast(if (Logins.save(origin, user, pass)) "Next time it's one tap" else "Couldn't save it") }
+        card.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        root.addView(card, FrameLayout.LayoutParams(minOf(rootW() - dp(20), dp(460)), WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = clearOfBar(dp(150)) })
+        loginCard = card
+        card.alpha = 0f; card.translationY = dp(18).toFloat()
+        card.animate().alpha(1f).translationY(0f).setDuration(280).setInterpolator(Ui.softBounce).start()
+        main.postDelayed({ if (loginCard === card) dropLoginCard() }, 20_000)
+    }
+
+    /** Your remembered sign-ins. Opening the list always asks for your fingerprint. */
+    private fun showLogins(ask: Boolean = true) {
+        if (ask) { askOwner("Your sign-ins", "Unlock the list") { showLogins(false) }; return }
+        val back = { showSettingsCat("autofill") }
+        showPages("Sign-ins", { Logins.all().sortedBy { it.site }.map { Page(it.origin + "#" + it.id, it.user.ifBlank { "No username" }, it.used) } }, "None yet. After you sign in somewhere, Connectable offers to remember it.",
+            "Tap for options · swipe to delete", { it.site }, action = "‹ Settings" to back, onHold = null, keep = null, chips = null,
+            onOpen = { p -> Logins.byId(p.url.substringAfterLast('#'))?.let { l -> glassMenu("${l.user.ifBlank { "No username" }} · ${l.site}", listOf(
+                "Open ${l.site}" to { closeSheet(); newTab(l.origin, select = true); Unit },
+                "Copy username" to { copy(l.user) },
+                "Copy password" to { copySecret(l.pass) },
+                "Delete" to { Logins.delete(l.id); showLogins(false) })) } },
+            onDelete = { p -> Logins.delete(p.url.substringAfterLast('#')) })
+    }
+
+    /** Copied without showing up in the clipboard preview or its history. */
+    private fun copySecret(s: String) {
+        val clip = ClipData.newPlainText("password", s).apply { description.extras = android.os.PersistableBundle().apply { putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true) } }
+        getSystemService(ClipboardManager::class.java).setPrimaryClip(clip); toast("Password copied")
+    }
+
+    private fun askOwner(title: String, sub: String, onNo: () -> Unit = {}, onOk: () -> Unit) {
+        val auth = android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_WEAK or android.hardware.biometrics.BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        if (getSystemService(android.hardware.biometrics.BiometricManager::class.java).canAuthenticate(auth) != android.hardware.biometrics.BiometricManager.BIOMETRIC_SUCCESS) {
+            onNo(); toast("Set up a fingerprint, face or screen lock first"); return
+        }
+        android.hardware.biometrics.BiometricPrompt.Builder(this).setTitle(title).setSubtitle(sub).setAllowedAuthenticators(auth).setConfirmationRequired(false).build()
+            .authenticate(android.os.CancellationSignal(), mainExecutor, object : android.hardware.biometrics.BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: android.hardware.biometrics.BiometricPrompt.AuthenticationResult?) { onOk() }
+                override fun onAuthenticationError(code: Int, why: CharSequence?) { onNo() }
+            })
+    }
 
     /** A name / email / address box on the page got focus. */
     private fun autofillFocus(s: GeckoSession) {
@@ -5167,8 +5758,9 @@ class MainActivity : Activity() {
     }
 
     private fun hideFillStrip() {
+        if (askingOwner) return
         main.removeCallbacks(hideFillLater)
-        dropGeckoFill()
+        dropGeckoFill(); dropLogin()
         fillSession = null
         val v = fillStrip ?: return
         fillStrip = null
@@ -5189,12 +5781,16 @@ class MainActivity : Activity() {
             setOnClickListener { performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK); onTap() }
             Ui.squish(this)
         }
-        if (profiles.isEmpty()) {
-            row.addView(chip("✨ Set up autofill", true) { hideFillStrip(); editProfile(null) })
+        val signIns = loginFill?.list.orEmpty()
+        signIns.take(5).forEachIndexed { i, l -> row.addView(chip("🔑 " + l.user.ifBlank { l.site }, i == 0) { doLogin(l) }) }
+        if (signIns.isNotEmpty() && fillSession == null && geckoFill == null) {
+            // a sign-in box: your address and phone have no business here
+        } else if (profiles.isEmpty()) {
+            row.addView(chip("✨ Set up autofill", signIns.isEmpty()) { hideFillStrip(); editProfile(null) })
         } else {
             profiles.take(4).forEachIndexed { i, p ->
                 val label = if (profiles.size == 1) "✨ Fill my info" else "✨ ${p.label}"
-                row.addView(chip(label, i == 0) { doFill(p) })
+                row.addView(chip(label, i == 0 && signIns.isEmpty()) { doFill(p) })
             }
             row.addView(chip("✎", false) { hideFillStrip(); showAutofill() })
         }
@@ -5438,7 +6034,8 @@ class MainActivity : Activity() {
         }
         if (src != null && el.type == GeckoSession.ContentDelegate.ContextElement.TYPE_IMAGE) {
             items += Triple("🖼", "Open image in new tab") { newTab(src, select = true); Unit }
-            items += Triple("⇩", "Download image") { Downloads.url(this, src) }
+            items += Triple("⇩", "Download image") { Downloads.url(this, src, page = t.url, hidden = t.private); Unit }
+            if (src.startsWith("http")) items += Triple("◎", "Search with Google Lens") { newTab("https://lens.google.com/uploadbyurl?url=" + Uri.encode(src), select = true); Unit }
             items += Triple("⎘", "Copy image link") { copy(src) }
         }
         if (items.isEmpty()) return
@@ -5455,6 +6052,80 @@ class MainActivity : Activity() {
         }
     }
 
+    // ============================================================ search shortcuts, backup
+
+    private fun addSearchKey(old: SearchKey? = null) {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(4), dp(20), 0) }
+        fun field(hint: String, value: String, type: Int) = EditText(this).apply { this.hint = hint; setText(value); isSingleLine = true; inputType = type; box.addView(this) }
+        val key = field("Short word, like ebay", old?.key ?: "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
+        val url = field("The site's search link", old?.url ?: active?.url?.takeIf { SearchKeys.template(it) != null } ?: "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        val d = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle(if (old == null) "Add a search shortcut" else "Edit shortcut")
+            .setMessage("Search for anything on the site, copy the link of the results page, and paste it here.").setView(box)
+            .setPositiveButton("Save") { _, _ ->
+                val k = key.text.toString().trim().lowercase(); val u = SearchKeys.template(url.text.toString())
+                when {
+                    k.isEmpty() || ' ' in k -> toast("The short word needs to be one word")
+                    u == null -> toast("Couldn't tell where the search words go in that link")
+                    else -> { prefs.searchKeys = prefs.searchKeys.filter { it.key != k && it.key != old?.key } + SearchKey(k, host(u).substringBeforeLast('.').replaceFirstChar { it.uppercase() }, u); toast("Type \u201c$k\u201d and a space to use it"); showSettingsCat("search", false) }
+                }
+            }.setNegativeButton("Cancel", null).create()
+        d.window?.setBackgroundDrawable(Ui.glass(this, 26f, 0xFA)); d.show()
+    }
+
+    private fun askBackup() {
+        val d = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Back up Connectable")
+            .setMessage("Puts your bookmarks, Later, history, open tabs, themes and settings in one file.\n\nAnyone with the file can read it, so keep it somewhere private. Your sign-ins, My info and Privacy mode aren't in it.")
+            .setPositiveButton("Choose where") { _, _ ->
+                val name = "Connectable backup ${java.time.LocalDate.now()}.json"
+                try { startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/json").putExtra(Intent.EXTRA_TITLE, name), REQ_BACKUP) } catch (_: Exception) { toast("No files app found") }
+            }.setNegativeButton("Cancel", null).create()
+        d.window?.setBackgroundDrawable(Ui.glass(this, 26f, 0xFA)); d.show()
+    }
+
+    private fun writeBackup(to: Uri) {
+        val b = bookmarks.items.toList(); val l = parked.items.toList(); val h = history.items.toList()
+        val open = normalTabs.filter { it.url.isNotBlank() }.map { Backup.OpenTab(it.url, it.title, it.group, it.pinned) }
+        Thread {
+            val ok = try { contentResolver.openOutputStream(to, "wt")!!.use { it.write(Backup.write(b, l, h, open, Backup.settings(this), System.currentTimeMillis()).toByteArray()) }; true } catch (_: Exception) { false }
+            main.post { toast(if (ok) "Backed up ${b.size} bookmarks and ${open.size} tabs" else "Couldn't write the backup") }
+        }.start()
+    }
+
+    private fun askRestore(c: Backup.Contents) {
+        val d = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Restore this backup?")
+            .setMessage("From ${java.text.DateFormat.getDateInstance(java.text.DateFormat.LONG).format(java.util.Date(c.time))}: ${c.bookmarks.size} bookmarks, ${c.tabs.size} tabs and ${c.later.size} in Later.\n\nWhat you have now stays. Settings and themes change to the ones in the backup.")
+            .setPositiveButton("Restore") { _, _ -> restore(c) }.setNegativeButton("Cancel", null).create()
+        d.window?.setBackgroundDrawable(Ui.glass(this, 26f, 0xFA)); d.show()
+    }
+
+    private fun restore(c: Backup.Contents) {
+        val n = bookmarks.merge(c.bookmarks); parked.merge(c.later); history.merge(c.history)
+        val have = normalTabs.mapTo(HashSet()) { it.url }
+        c.tabs.filter { have.add(it.url) }.forEach { o -> normalTabs.add(if (o.pinned) normalTabs.count { it.pinned } else normalTabs.size, Tab(o.url, o.title).apply { group = o.group; pinned = o.pinned }) }
+        Backup.restoreSettings(this, c.settings)
+        Themes.custom = prefs.customThemes; Ui.style = prefs.style; Ui.theme = savedTheme()
+        runtime.settings.setForceUserScalableEnabled(prefs.pinchZoom); Stay.sync(this, runtime); Gecko.applyPrivacy(this); Gecko.applyDarkMode(this)
+        reskin(); refreshTabCount(); saveTabsSoon(); applySite()
+        toast("Restored · $n new bookmark${if (n == 1) "" else "s"}")
+    }
+
+    /** Sign-ins from a password app's export: keep them, then get rid of the file, because anyone can read it. */
+    private fun askImportLogins(list: List<Logins.Login>, file: Uri) {
+        if (list.isEmpty()) { toast("No sign-ins in that file"); return }
+        val d = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Bring in ${list.size} sign-in${if (list.size == 1) "" else "s"}?")
+            .setMessage("They'll be locked on this phone, and one tap away when a site asks. Nothing changes in your password app.")
+            .setPositiveButton("Bring them in") { _, _ ->
+                val n = Logins.saveAll(list)
+                if (n < 0) { toast("Couldn't save them"); return@setPositiveButton }
+                val e = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Delete the exported file?")
+                    .setMessage("${if (n == 0) "You already had all of them." else "Added $n."} The file still has every password in it, and anyone who opens it can read them.")
+                    .setPositiveButton("Delete it") { _, _ -> toast(if (try { android.provider.DocumentsContract.deleteDocument(contentResolver, file) } catch (_: Exception) { false }) "File deleted" else "Couldn't delete it. Please delete it in your files app.") }
+                    .setNegativeButton("Keep it", null).create()
+                e.window?.setBackgroundDrawable(Ui.glass(this, 26f, 0xFA)); e.show()
+            }.setNegativeButton("Cancel", null).create()
+        d.window?.setBackgroundDrawable(Ui.glass(this, 26f, 0xFA)); d.show()
+    }
+
     // ============================================================ import / updates / helpers
 
     private fun pickImport() {
@@ -5468,10 +6139,12 @@ class MainActivity : Activity() {
         Thread {
             val msg = try {
                 val r = Importer.import(this, uri, bookmarks, history)
+                if (r.logins != null) { main.post { askImportLogins(r.logins, uri) }; return@Thread }
+                if (r.backup != null) { main.post { askRestore(r.backup) }; return@Thread }
                 when {
-                    r.bookmarks > 0 -> "Imported ${r.bookmarks} bookmarks"
+                    r.bookmarks > 0 || r.sorted > 0 -> listOf(if (r.bookmarks > 0) "Imported ${r.bookmarks} bookmarks" else "", if (r.sorted > 0) "put ${r.sorted} you already had into folders" else "").filter { it.isNotBlank() }.joinToString(", ").replaceFirstChar { it.uppercase() }
                     r.history > 0 -> "Imported ${r.history} history entries"
-                    else -> "Didn't find any bookmarks or history in that file"
+                    else -> "Didn't find anything to bring in from that file"
                 }
             } catch (e: Exception) { "Import failed: ${e.message}" }
             main.post { toast(msg); refreshBar() }

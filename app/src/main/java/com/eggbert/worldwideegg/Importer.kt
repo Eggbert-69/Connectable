@@ -5,35 +5,62 @@ import android.net.Uri
 import org.json.JSONObject
 import org.jsoup.Jsoup
 
-/** Imports bookmarks (Chrome/Edge/Firefox HTML export) and history (Google Takeout JSON or CSV). */
+/** Imports bookmarks (Chrome/Edge/Firefox HTML export), history (Google Takeout JSON or CSV), and spots password exports and Connectable's own backups. */
 object Importer {
 
-    data class Result(val bookmarks: Int, val history: Int)
+    /** [sorted]: bookmarks you already had that got their folder. [logins] and [backup] are handed back, since both need a yes first. */
+    class Result(val bookmarks: Int, val history: Int, val sorted: Int = 0, val logins: List<Logins.Login>? = null, val backup: Backup.Contents? = null)
 
     fun import(c: Context, uri: Uri, bookmarks: PageList, history: PageList): Result {
         val text = c.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: return Result(0, 0)
         val trimmed = text.removePrefix("\uFEFF").trimStart()
         return when {
+            Backup.isBackup(trimmed) -> Result(0, 0, backup = Backup.read(trimmed))
             trimmed.startsWith("{") -> Result(0, takeout(trimmed, history))
-            trimmed.startsWith("<") ->
-                Result(html(text, bookmarks), 0)
+            trimmed.startsWith("<") -> html(text, bookmarks).let { (n, sorted) -> Result(n, 0, sorted) }
+            Logins.isExport(trimmed) -> Result(0, 0, logins = Logins.fromExport(trimmed))
             else -> Result(0, csv(text, history))
         }
     }
 
-    private fun html(text: String, bookmarks: PageList): Int {
-        var n = 0
-        val existing = onMain { bookmarks.items.mapTo(HashSet()) { it.url } }
-        val add = ArrayList<Page>()
+    /** Bookmarks from another browser, in the folders they were in there. Ones you already have just get their folder, if they don't have one yet. */
+    private fun html(text: String, bookmarks: PageList): Pair<Int, Int> {
+        val found = bookmarksFrom(text)
+        return onMain {
+            val at = HashMap<String, Int>(); bookmarks.items.forEachIndexed { i, p -> at[p.url] = i }
+            var sorted = 0; val add = ArrayList<Page>()
+            found.forEach { p ->
+                val i = at[p.url]
+                if (i == null) { add += p; at[p.url] = -1 }
+                else if (i >= 0 && p.folder.isNotBlank() && bookmarks.items[i].folder.isBlank()) { bookmarks.items[i] = bookmarks.items[i].copy(folder = p.folder); sorted++ }
+            }
+            bookmarks.items.addAll(add); bookmarks.save()
+            add.size to sorted
+        }
+    }
+
+    /** The names browsers give the folder everything sits in. Being in there isn't worth a folder of its own. */
+    private val rootNames = setOf("bookmarks bar", "favorites bar", "bookmarks", "favorites", "other bookmarks", "other favorites", "mobile bookmarks", "mobile favorites", "bookmarks toolbar", "bookmarks menu", "unsorted bookmarks")
+
+    internal fun bookmarksFrom(text: String): List<Page> {
+        val out = ArrayList<Page>(); val seen = HashSet<String>()
         for (link in Jsoup.parse(text).select("a[href]")) {
             val url = link.attr("href").trim()
-            if ((!url.startsWith("http://", true) && !url.startsWith("https://", true)) || url in existing) continue
+            if ((!url.startsWith("http://", true) && !url.startsWith("https://", true)) || !seen.add(url)) continue
             val secs = link.attr("add_date").toLongOrNull() ?: 0L
-            add.add(Page(url, link.text(), if (secs in 1L..(Long.MAX_VALUE / 1000)) secs * 1000 else System.currentTimeMillis()))
-            existing += url; n++
+            out += Page(url, link.text(), if (secs in 1L..(Long.MAX_VALUE / 1000)) secs * 1000 else System.currentTimeMillis(), folderOf(link))
         }
-        onMain { bookmarks.items.addAll(add); bookmarks.save() }
-        return n
+        return out
+    }
+
+    /** A folder is a heading followed by a list, so it's the nearest heading before the list the link is in. */
+    private fun folderOf(link: org.jsoup.nodes.Element): String {
+        var list = link.parent()
+        while (list != null && list.tagName() != "dl") list = list.parent()
+        var before = list?.previousElementSibling()
+        while (before != null && before.tagName() != "h3") before = if (before.tagName() == "p") before.previousElementSibling() else null
+        val name = before?.text()?.trim().orEmpty()
+        return if (name.lowercase() in rootNames || before?.attr("personal_toolbar_folder") == "true") "" else name.take(40)
     }
 
     private fun takeout(text: String, history: PageList): Int {

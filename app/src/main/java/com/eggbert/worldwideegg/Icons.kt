@@ -68,6 +68,16 @@ object Icons {
         "⋯" to Icon(R.drawable.sp_menu, "Menu"),
         "⎘" to Icon(R.drawable.sp_link, "Copy link"),
         "🧩" to Icon(R.drawable.sp_extension, "Extensions"),
+        "🎤" to Icon(R.drawable.sp_mic, "Speak"),
+        "▣" to Icon(R.drawable.sp_scan, "Scan a code"),
+        "📌" to Icon(R.drawable.sp_pin, "Pin"),
+        "📁" to Icon(R.drawable.sp_folder, "Folder"),
+        "🔑" to Icon(R.drawable.sp_key, "Sign-in"),
+        "🔊" to Icon(R.drawable.sp_speaker, "Read out loud"),
+        "‖" to Icon(R.drawable.sp_pause, "Pause"),
+        "☑" to Icon(R.drawable.sp_select, "Select"),
+        "◎" to Icon(R.drawable.sp_lens, "Search this picture"),
+        "📄" to Icon(R.drawable.sp_file, "File"),
     )
 
     /** Splits [s] into symbols (whole emoji, not halves), dropping emoji variation selectors. */
