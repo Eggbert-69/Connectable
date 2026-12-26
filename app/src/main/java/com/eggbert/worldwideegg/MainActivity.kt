@@ -849,6 +849,8 @@ class MainActivity : Activity() {
             v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
             spots.hinted = true
             moveBarTo(BarMath.spot(v.translationX + v.width / 2f, v.translationY, v.height, barRoom(0), snapX(), dp(18).toFloat()))
+            // once you've put it somewhere over a page, it stays the little bubble until you tap it
+            if (!homeShown && idle()) { tucked = true; setMinimized(true) }
         }
 
         override fun onFlipMove(dx: Float) { v.getChildAt(0).translationX = dx * 0.25f }
